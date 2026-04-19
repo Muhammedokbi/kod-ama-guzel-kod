@@ -1,0 +1,14 @@
+// --- ESP32 İçin Gelen Komutu Okuma ve Feedback Gönderme Bölümü ---
+if (client.available()) {
+    String req = client.readStringUntil('\n'); // Python'dan gelen SN... paketini oku
+    
+    if (req.startsWith("SN")) {
+        int commandValue = req.substring(2).toInt();
+        
+        // --- Buraya Motor/Servo Kontrol Fonksiyonlarını Yaz ---
+        // Örn: myServo.write(commandValue); 
+        
+        // Python'un recv() ile beklediği Feedback'i geri gönder (Buffer'ı boş tutar)
+        client.print("FB: Received " + String(commandValue) + "\n");
+    }
+}

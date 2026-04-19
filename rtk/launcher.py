@@ -1,0 +1,1363 @@
+"""
+Araç Kontrol Paneli
+────────────────────
+• Tek ekranda tam görünüm — kaydırma yok
+• Sol sütun  : kontrol + log + lidar
+• Orta sütun : GPS / RTK metrikleri + pusula
+• Sağ sütun  : canlı grafikler + IMU + ZED
+"""
+
+import sys, os, glob, subprocess, socket, math, datetime, struct, threading
+from collections import deque
+
+import serial.tools.list_ports
+from PyQt5.QtWidgets import (
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout,
+    QGridLayout, QFrame, QLabel, QPushButton,
+    QComboBox, QTextEdit, QSizePolicy
+)
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QPointF
+from PyQt5.QtGui import QFont, QPainter, QPen, QColor, QPolygonF, QBrush, QPixmap
+
+# ══════════════════════════════════════════════════════
+#  TEMA  — tüm renkler tek yerde
+# ══════════════════════════════════════════════════════
+class T:
+    BG0    = "#080808"   # pencere arka planı
+    BG1    = "#101010"   # panel
+    BG2    = "#161616"   # kart
+    BG3    = "#1e1e1e"   # hover
+    LINE   = "#242424"   # ayraç / border
+    TEXT   = "#d8d8d8"
+    MUTED  = "#505050"
+    DIM    = "#303030"
+
+    # Aksanlar — düşük doygunluk, göz yormaz
+    GREEN  = "#2ecc71"
+    BLUE   = "#3b9eff"
+    AMBER  = "#e6a817"
+    RED    = "#e05252"
+    TEAL   = "#1abc9c"
+    PURPLE = "#9b6dff"
+    PINK   = "#d45f9e"
+
+    MONO = "'Courier New','DejaVu Sans Mono',monospace"
+    SANS = "'Segoe UI','Ubuntu',sans-serif"
+
+    @staticmethod
+    def fix(n):
+        return {
+            0: ("No Fix",    T.RED),
+            1: ("Dead Reck", "#e07020"),
+            2: ("2D Fix",    T.AMBER),
+            3: ("3D Fix",    "#c8c820"),
+            4: ("DGPS",      "#80c8ff"),
+            5: ("Float RTK", T.BLUE),
+            6: ("Fixed RTK", T.GREEN),
+        }.get(n, ("?", T.MUTED))
+
+
+# ══════════════════════════════════════════════════════
+#  KÜÇÜK BİLEŞENLER
+# ══════════════════════════════════════════════════════
+
+def hdiv():
+    f = QFrame(); f.setFrameShape(QFrame.HLine)
+    f.setFixedHeight(1)
+    f.setStyleSheet(f"background:{T.LINE}; border:none;")
+    return f
+
+def vdiv():
+    f = QFrame(); f.setFrameShape(QFrame.VLine)
+    f.setFixedWidth(1)
+    f.setStyleSheet(f"background:{T.LINE}; border:none;")
+    return f
+
+def sec_label(txt):
+    l = QLabel(txt)
+    l.setStyleSheet(f"color:{T.MUTED}; font-size:9px; letter-spacing:1.5px; font-family:{T.SANS};")
+    return l
+
+
+class Dot(QLabel):
+    def __init__(self, txt="—", color=None):
+        super().__init__(f"● {txt}")
+        self._style(color or T.MUTED)
+    def update(self, txt, color):
+        self.setText(f"● {txt}")
+        self._style(color)
+    def _style(self, c):
+        self.setStyleSheet(f"color:{c}; font-size:10px; font-family:{T.SANS};")
+
+
+class Card(QWidget):
+    """Koyu arka planlı küçük metrik kutusu."""
+    def __init__(self, label, fs=14):
+        super().__init__()
+        self.setStyleSheet(f"background:{T.BG2}; border-radius:4px;")
+        lay = QVBoxLayout(self); lay.setContentsMargins(8,5,8,5); lay.setSpacing(1)
+        self._l = QLabel(label)
+        self._l.setStyleSheet(f"color:{T.MUTED}; font-size:9px; font-family:{T.SANS};")
+        self._v = QLabel("—")
+        self._v.setStyleSheet(f"color:{T.TEXT}; font-size:{fs}px; font-weight:bold; font-family:{T.MONO};")
+        lay.addWidget(self._l); lay.addWidget(self._v)
+
+    def set(self, v, color=None):
+        self._v.setText(str(v))
+        if color:
+            self._v.setStyleSheet(f"color:{color}; font-size:14px; font-weight:bold; font-family:{T.MONO};")
+
+    def reset(self):
+        self._v.setText("—")
+        self._v.setStyleSheet(f"color:{T.TEXT}; font-size:14px; font-weight:bold; font-family:{T.MONO};")
+
+
+class LogBox(QTextEdit):
+    MAX = 200
+    def __init__(self, h=110):
+        super().__init__(); self.setReadOnly(True)
+        self.setFixedHeight(h)
+        self._n = 0
+        self.setStyleSheet(f"""
+            QTextEdit {{ background:{T.BG0}; color:{T.GREEN};
+                border:1px solid {T.LINE}; border-radius:4px;
+                padding:4px; font-family:{T.MONO}; font-size:10px; }}
+            QScrollBar:vertical {{ width:4px; background:{T.BG1}; }}
+            QScrollBar::handle:vertical {{ background:{T.DIM}; border-radius:2px; }}
+        """)
+    def log(self, msg, color=None):
+        self._n += 1
+        if self._n > self.MAX: self.clear(); self._n = 1
+        color = color or T.GREEN
+        safe = msg.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+        self.append(f'<span style="color:{color};">{safe}</span>')
+        self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
+
+
+class CtrlBtn(QPushButton):
+    """Kontrol butonu — ince border, yarı şeffaf bg."""
+    def __init__(self, txt, accent, h=30):
+        super().__init__(txt)
+        self.setFixedHeight(h)
+        a = accent
+        self.setStyleSheet(f"""
+            QPushButton {{ background:{a}15; color:{a}; border:1px solid {a}50;
+                border-radius:4px; font-size:11px; font-family:{T.SANS};
+                padding:0 10px; }}
+            QPushButton:hover   {{ background:{a}28; border-color:{a}aa; }}
+            QPushButton:pressed {{ background:{a}40; }}
+            QPushButton:disabled{{ color:{T.DIM}; border-color:{T.LINE}; background:{T.BG1}; }}
+        """)
+
+
+class ModeBtn(QPushButton):
+    """Büyük mod butonu — başlık + alt yazı."""
+    def __init__(self, title, sub, accent):
+        super().__init__()
+        a = accent
+        self.setFixedHeight(62)
+        self.setText(f"{title}\n{sub}")
+        self.setStyleSheet(f"""
+            QPushButton {{ background:{a}12; color:{a}; border:1px solid {a}40;
+                border-radius:6px; font-size:11px; font-weight:bold;
+                font-family:{T.SANS}; padding:8px 12px; text-align:left; line-height:1.5; }}
+            QPushButton:hover   {{ border-color:{a}99; background:{a}20; }}
+            QPushButton:pressed {{ background:{a}35; }}
+            QPushButton:disabled{{ color:{T.DIM}; border-color:{T.LINE}; background:{T.BG1}; }}
+        """)
+
+
+# ══════════════════════════════════════════════════════
+#  PUSULA
+# ══════════════════════════════════════════════════════
+class Compass(QWidget):
+    S = 96
+    def __init__(self):
+        super().__init__(); self._h = 0.0
+        self.setFixedSize(self.S, self.S)
+        self.setStyleSheet(f"background:{T.BG2}; border-radius:{self.S//2}px;")
+
+    def set(self, h): self._h = h % 360; self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        cx = cy = self.S // 2; r = cx - 6
+        p.setPen(QPen(QColor(T.LINE), 1)); p.setBrush(Qt.NoBrush)
+        p.drawEllipse(cx-r, cy-r, r*2, r*2)
+        p.setPen(QPen(QColor(T.DIM), 1))
+        p.drawEllipse(cx-r+8, cy-r+8, (r-8)*2, (r-8)*2)
+        for lbl, ang in [("K",0),("D",90),("G",180),("B",270)]:
+            rad = math.radians(ang-90)
+            tx = cx+(r+4)*math.cos(rad); ty = cy+(r+4)*math.sin(rad)+4
+            p.setPen(QColor(T.MUTED)); p.setFont(QFont("Segoe UI",7))
+            p.drawText(int(tx)-5,int(ty)-7,10,10,Qt.AlignCenter,lbl)
+        p.save(); p.translate(cx,cy); p.rotate(self._h)
+        p.setBrush(QBrush(QColor(T.RED))); p.setPen(Qt.NoPen)
+        p.drawPolygon(QPolygonF([QPointF(0,-r+5),QPointF(-4,9),QPointF(4,9)]))
+        p.setBrush(QBrush(QColor(T.DIM)))
+        p.drawPolygon(QPolygonF([QPointF(0,r-5),QPointF(-4,-9),QPointF(4,-9)]))
+        p.restore()
+        p.setPen(QColor(T.TEXT)); p.setFont(QFont("Courier New",8,QFont.Bold))
+        p.drawText(0,cy-7,self.S,16,Qt.AlignCenter,f"{self._h:.0f}°")
+
+
+# ══════════════════════════════════════════════════════
+#  SPARKLINE
+# ══════════════════════════════════════════════════════
+class Spark(QWidget):
+    N = 80
+    def __init__(self, color=T.BLUE, h=40):
+        super().__init__()
+        self._d = deque([0.0]*self.N, maxlen=self.N)
+        self._c = QColor(color)
+        self.setFixedHeight(h)
+        self.setStyleSheet(f"background:{T.BG0}; border-radius:3px;")
+
+    def push(self, v):
+        self._d.append(max(0.0, v)); self.update()
+
+    def stats(self):
+        d = [x for x in self._d if x > 0]
+        if not d: return dict(now=0.0, avg=0.0, max=0.0, std=0.0)
+        avg = sum(d)/len(d)
+        return dict(now=list(self._d)[-1], avg=avg,
+                    max=max(d),
+                    std=math.sqrt(sum((x-avg)**2 for x in d)/len(d)))
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        w,h = self.width(), self.height()
+        d = list(self._d)
+        mx = max(d) if max(d) > 0 else 0.001
+        pts = [QPointF(i/(len(d)-1)*w, h-2-(v/mx)*(h-4)) for i,v in enumerate(d)]
+        fc = QColor(self._c); fc.setAlpha(28)
+        fp = [QPointF(0,h)] + pts + [QPointF(w,h)]
+        p.setBrush(QBrush(fc)); p.setPen(Qt.NoPen)
+        p.drawPolygon(QPolygonF(fp))
+        p.setPen(QPen(self._c, 1.4))
+        for i in range(len(pts)-1): p.drawLine(pts[i], pts[i+1])
+        if pts:
+            p.setBrush(QBrush(self._c)); p.setPen(Qt.NoPen)
+            p.drawEllipse(pts[-1], 2.5, 2.5)
+
+
+# ══════════════════════════════════════════════════════
+#  CANLI GRAFİK  (gömülü, kaydırma yok)
+# ══════════════════════════════════════════════════════
+class Chart(QWidget):
+    N = 100
+    def __init__(self, title, unit="", color=T.BLUE):
+        super().__init__()
+        self._d = deque([0.0]*self.N, maxlen=self.N)
+        self._title = title; self._unit = unit
+        self._c = QColor(color)
+        self.setStyleSheet(f"background:{T.BG0}; border-radius:4px;")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def push(self, v): self._d.append(v); self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        W,H = self.width(), self.height()
+        PAD = 3; d = list(self._d)
+
+        # grid
+        p.setPen(QPen(QColor(T.LINE), 1))
+        for i in range(1,4): p.drawLine(PAD, H*i//4, W-PAD, H*i//4)
+
+        # başlık
+        p.setPen(QColor(T.MUTED)); p.setFont(QFont(T.SANS, 7))
+        p.drawText(PAD+4, 12, self._title)
+
+        if len(set(d)) <= 1: return
+        mn,mx = min(d),max(d); rng=(mx-mn) or 1.0
+        mn -= rng*0.1; mx += rng*0.1; rng=mx-mn
+
+        def gy(v): return H-PAD-((v-mn)/rng)*(H-PAD*2)
+
+        # min/max etiket
+        p.setFont(QFont("Courier New", 7))
+        p.drawText(PAD+4, H-3, f"{mn:.1f}")
+        p.drawText(PAD+4, 22, f"{mx:.1f}{self._unit}")
+
+        pts=[QPointF(PAD+i/(len(d)-1)*(W-PAD*2), gy(v)) for i,v in enumerate(d)]
+
+        # fill
+        fp=[QPointF(PAD,H-PAD)]+pts+[QPointF(W-PAD,H-PAD)]
+        fc=QColor(self._c); fc.setAlpha(22)
+        p.setBrush(QBrush(fc)); p.setPen(Qt.NoPen)
+        p.drawPolygon(QPolygonF(fp))
+
+        # çizgi
+        p.setPen(QPen(self._c,1.6))
+        for i in range(len(pts)-1): p.drawLine(pts[i],pts[i+1])
+
+        # son değer
+        if pts:
+            lv=d[-1]; lp=pts[-1]
+            p.setBrush(QBrush(QColor(T.RED))); p.setPen(Qt.NoPen)
+            p.drawEllipse(lp,3,3)
+            p.setPen(QColor(T.TEXT)); p.setFont(QFont("Courier New",7,QFont.Bold))
+            p.drawText(int(lp.x())+5,int(lp.y())+4,f"{lv:.2f}{self._unit}")
+
+
+# ══════════════════════════════════════════════════════
+#  IMU TABLOSU (kompakt)
+# ══════════════════════════════════════════════════════
+class ImuTable(QWidget):
+    imu_sig = pyqtSignal(float, float)  # pitch, roll
+    AXES = ["R","P","Y","AX","AY","AZ"]
+
+    def __init__(self):
+        super().__init__()
+        self._hist = {k: deque(maxlen=50) for k in self.AXES}
+        self._csv  = None
+        self._build()
+
+    def _build(self):
+        lay = QVBoxLayout(self); lay.setContentsMargins(0,0,0,0); lay.setSpacing(4)
+
+        hdr = QHBoxLayout()
+        t = QLabel("IMU / SENSÖR")
+        t.setStyleSheet(f"color:{T.MUTED}; font-size:9px; letter-spacing:1px;")
+        hdr.addWidget(t); hdr.addStretch()
+        self.rec_btn = CtrlBtn("● REC", T.RED, 22)
+        self.rec_btn.setCheckable(True)
+        self.rec_btn.toggled.connect(self._toggle)
+        hdr.addWidget(self.rec_btn)
+        lay.addLayout(hdr)
+
+        g = QGridLayout(); g.setSpacing(2); g.setContentsMargins(0,0,0,0)
+        for ci,h in enumerate(["","anlık","min","max","std"]):
+            l=QLabel(h); l.setStyleSheet(f"color:{T.DIM}; font-size:8px;")
+            g.addWidget(l,0,ci)
+
+        self._cells = {}
+        for ri,key in enumerate(self.AXES,1):
+            kl=QLabel(key); kl.setStyleSheet(f"color:{T.MUTED}; font-size:9px;")
+            g.addWidget(kl,ri,0)
+            self._cells[key]=[]
+            for ci in range(4):
+                l=QLabel("—"); l.setStyleSheet(f"color:{T.TEXT}; font-size:9px; font-family:{T.MONO};")
+                g.addWidget(l,ri,ci+1); self._cells[key].append(l)
+        lay.addLayout(g)
+
+    def _toggle(self, on):
+        if on:
+            ts=datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            path=os.path.join(os.path.dirname(os.path.abspath(__file__)),f"IMU_{ts}.csv")
+            try:
+                self._csv=open(path,"w",encoding="utf-8")
+                self._csv.write("timestamp,"+",".join(self.AXES)+"\n")
+                self.rec_btn.setText("■ STOP")
+            except: self.rec_btn.setChecked(False)
+        else:
+            if self._csv: self._csv.close(); self._csv=None
+            self.rec_btn.setText("● REC")
+
+    def parse(self, msg):
+        if "IMU:" not in msg: return
+        try:
+            raw={}
+            for tok in msg.split("IMU:")[1].strip().split():
+                if ":" in tok:
+                    k,v=tok.split(":",1); raw[k]=float(v)
+            row=[]
+            for key in self.AXES:
+                val=raw.get(key,0.0); q=self._hist[key]; q.append(val)
+                avg=sum(q)/len(q)
+                std=math.sqrt(sum((x-avg)**2 for x in q)/len(q))
+                c=T.RED if std>5 else T.GREEN if std<1 else T.TEXT
+                cells=self._cells[key]
+                cells[0].setText(f"{val:.1f}")
+                cells[1].setText(f"{min(q):.1f}")
+                cells[2].setText(f"{max(q):.1f}")
+                cells[3].setText(f"{std:.2f}")
+                cells[3].setStyleSheet(f"color:{c}; font-size:9px; font-family:{T.MONO};")
+                row.append(str(val))
+            if self._csv and self.rec_btn.isChecked():
+                ts=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                self._csv.write(f"{ts},{','.join(row)}\n"); self._csv.flush()
+            self.imu_sig.emit(raw.get("P",0.0), raw.get("R",0.0))
+        except: pass
+
+
+# ══════════════════════════════════════════════════════
+#  THREAD'LER
+# ══════════════════════════════════════════════════════
+
+class MavThread(QThread):
+    data  = pyqtSignal(dict)
+    log   = pyqtSignal(str, str)
+
+    def __init__(self, port):
+        super().__init__(); self._port=port; self._run=True
+
+    def run(self):
+        try:
+            from pymavlink import mavutil
+            self.log.emit(f"MAVLink → {self._port}", T.BLUE)
+            conn=mavutil.mavlink_connection(self._port, baud=57600)
+            s=dict(lat=0.,lon=0.,alt=0.,hdg=0.,spd=0.,pitch=0.,roll=0.,
+                   sats=0,fix_type=0,hdop=99.,vdop=99.,herr=0.,verr=0.)
+            while self._run:
+                msg=conn.recv_match(
+                    type=["GLOBAL_POSITION_INT","GPS_RAW_INT","GPS2_RAW","ATTITUDE"],
+                    blocking=True, timeout=2)
+                if not msg: continue
+                t=msg.get_type()
+                if t=="GLOBAL_POSITION_INT":
+                    s["lat"]=msg.lat/1e7; s["lon"]=msg.lon/1e7
+                    s["alt"]=msg.alt/1000.; s["spd"]=math.sqrt(msg.vx**2+msg.vy**2)/100.
+                    if msg.hdg!=65535: s["hdg"]=msg.hdg/100.
+                elif t in("GPS_RAW_INT","GPS2_RAW"):
+                    s["fix_type"]=msg.fix_type; s["sats"]=msg.satellites_visible
+                    if msg.eph!=65535: s["hdop"]=s["herr"]=msg.eph/100.
+                    if msg.epv!=65535: s["vdop"]=s["verr"]=msg.epv/100.
+                elif t=="ATTITUDE":
+                    s["pitch"]=math.degrees(msg.pitch); s["roll"]=math.degrees(msg.roll)
+                self.data.emit(dict(s))
+        except Exception as e:
+            self.log.emit(f"MAVLink hata: {e}", T.RED)
+
+    def stop(self): self._run=False
+
+
+class GpsDetect(QThread):
+    found = pyqtSignal(str)
+    log   = pyqtSignal(str, str)
+
+    def run(self):
+        self.log.emit("GPS taranıyor...", T.AMBER)
+        cands=[]
+        for p in serial.tools.list_ports.comports():
+            desc=(p.description or "").lower()
+            if any(k in desc for k in["ardupilot","pixhawk","3dr","mavlink","cube","gps"]):
+                cands.insert(0,p.device)
+            elif "acm" in p.device.lower() or "usb" in desc:
+                cands.append(p.device)
+        if not cands:
+            cands=sorted(set(glob.glob("/dev/ttyACM*")+glob.glob("/dev/ttyUSB*")))
+        for port in cands:
+            try:
+                import serial as _s
+                s=_s.Serial(port,57600,timeout=2); d=s.read(64); s.close()
+                if d:
+                    self.log.emit(f"GPS: {port}", T.GREEN)
+                    self.found.emit(port); return
+            except: continue
+        if cands: self.log.emit(f"Varsayılan: {cands[0]}", T.AMBER); self.found.emit(cands[0])
+        else: self.log.emit("GPS bulunamadı!", T.RED); self.found.emit("")
+
+
+class TcpThread(QThread):
+    status = pyqtSignal(bool, str)
+    def __init__(self, ip, port):
+        super().__init__(); self._ip=ip; self._port=port; self._s=None; self._run=True
+    def run(self):
+        try:
+            self._s=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+            self._s.settimeout(5); self._s.connect((self._ip,self._port))
+            self.status.emit(True,f"TCP bağlı → {self._ip}:{self._port}")
+            while self._run: self.msleep(500)
+        except Exception as e: self.status.emit(False,f"TCP: {e}")
+    def stop(self):
+        self._run=False
+        if self._s:
+            try: self._s.close()
+            except: pass
+
+
+class UdpThread(QThread):
+    frame = pyqtSignal(bytes)
+    def __init__(self, port):
+        super().__init__(); self._port=port; self._run=True
+    def run(self):
+        sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+        try:
+            sock.bind(("0.0.0.0",self._port)); sock.settimeout(0.5)
+            while self._run:
+                try: d,_=sock.recvfrom(65536);
+                except socket.timeout: continue
+                if d: self.frame.emit(d)
+        except: pass
+        finally: sock.close()
+    def stop(self): self._run=False
+
+
+# ══════════════════════════════════════════════════════
+#  LİDAR GÖRÜNÜMÜ (top-down radar)
+# ══════════════════════════════════════════════════════
+class LidarView(QWidget):
+    """
+    rslidar_points nokta bulutunu kuş bakışı (XY düzlemi) olarak çizer.
+    Noktalar z yüksekliğine göre ROS/RViz tarzı renk skalasıyla boyanır:
+      düşük z → mor/mavi → yeşil → sarı → turuncu → kırmızı → yüksek z
+    • Araç merkezdedir; ilerisi yukarı (+X lidar = ekranda yukarı).
+    • ENGEL_MESAFE metre içinde ve ±ENGEL_ACIKLIK derece koni içinde nokta
+      varsa kırmızı uyarı çerçevesi gösterilir.
+    """
+    MAX_RANGE     = 15.0   # metre — görüntü ölçeği
+    POINT_LIMIT   = 8000   # performans için max nokta
+    Z_MIN         = -1.5   # renk skalası alt sınır (metre)
+    Z_MAX         =  3.0   # renk skalası üst sınır (metre)
+
+    obstacle_changed = pyqtSignal(bool)
+
+    # ROS/RViz "rainbow" renk paleti: 0.0 → mor, 0.25→mavi, 0.5→yeşil,
+    # 0.75→sarı/turuncu, 1.0→kırmızı
+    _PALETTE = [
+        (0.00, (148,  0, 211)),   # mor
+        (0.15, (  0,  0, 255)),   # mavi
+        (0.35, (  0, 255, 255)),  # cyan
+        (0.50, (  0, 255,   0)),  # yeşil
+        (0.65, (255, 255,   0)),  # sarı
+        (0.80, (255, 128,   0)),  # turuncu
+        (1.00, (255,   0,   0)),  # kırmızı
+    ]
+
+    def __init__(self):
+        super().__init__()
+        # (x, y, z) metre cinsinden
+        self._points: list[tuple[float, float, float]] = []
+        self._obstacle = False
+        self.setStyleSheet(f"background:#050a05; border:1px solid {T.LINE}; border-radius:4px;")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    @staticmethod
+    def _z_to_color(z: float, z_min: float, z_max: float) -> QColor:
+        """z değerini RViz rainbow paletine göre QColor'a çevirir."""
+        t = max(0.0, min(1.0, (z - z_min) / max(z_max - z_min, 0.001)))
+        pal = LidarView._PALETTE
+        for i in range(len(pal) - 1):
+            t0, c0 = pal[i]; t1, c1 = pal[i + 1]
+            if t <= t1:
+                f = (t - t0) / (t1 - t0)
+                r = int(c0[0] + f * (c1[0] - c0[0]))
+                g = int(c0[1] + f * (c1[1] - c0[1]))
+                b = int(c0[2] + f * (c1[2] - c0[2]))
+                return QColor(r, g, b)
+        return QColor(*pal[-1][1])
+
+    # Engel tespiti parametreleri
+    ENGEL_MESAFE   = 2.30   # metre — bu mesafe içindeki nesneler engel
+    ENGEL_ACIKLIK  = 25.0   # derece — araç önündeki koni yarı açısı (her yana)
+    ENGEL_Z_MIN    = 0.10   # metre — zemin ve gürültü filtresi: bunun altı yok sayılır
+    ENGEL_Z_MAX    = 2.50   # metre — tavan/dal gibi çok yüksek şeyler yok sayılır
+    ENGEL_MIN_PTS  = 8      # koni içinde en az bu kadar nokta olmalı = gerçek engel
+
+    def update_points(self, pts: list[tuple[float, float, float]]):
+        """Ana thread'den çağrılır (signal ile). pts = [(x,y,z), …]"""
+        self._points = pts
+
+        # ── Engel kontrolü ──────────────────────────────────────────────
+        # Sadece z filtreli (zemin + tavan dışı) ve koni içindeki noktalar sayılır
+        engel_pts = 0
+        for x, y, z in pts:
+            # Zemin ve gürültü filtresi
+            if z < self.ENGEL_Z_MIN or z > self.ENGEL_Z_MAX:
+                continue
+            # İleri yön kontrolü — lidar +X ileri
+            if x <= 0:
+                continue
+            dist = math.hypot(x, y)
+            if dist > self.ENGEL_MESAFE:
+                continue
+            # Koni açısı kontrolü
+            angle = math.degrees(math.atan2(abs(y), x))
+            if angle <= self.ENGEL_ACIKLIK:
+                engel_pts += 1
+                if engel_pts >= self.ENGEL_MIN_PTS:
+                    break   # yeterli nokta bulundu, döngüden çık
+
+        obs = engel_pts >= self.ENGEL_MIN_PTS
+        if obs != self._obstacle:
+            self._obstacle = obs
+            self.obstacle_changed.emit(obs)
+        self.update()
+
+    def clear(self):
+        self._points = []
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        W, H = self.width(), self.height()
+        cx, cy = W // 2, H // 2
+        scale = min(W, H) / 2 / self.MAX_RANGE  # px / metre
+
+        # ── Arka plan grid (ROS tarzı koyu yeşil ızgara) ──
+        p.setPen(QPen(QColor(20, 40, 20), 1))
+        grid_step_px = int(2.5 * scale)
+        if grid_step_px > 5:
+            x0 = cx % grid_step_px
+            y0 = cy % grid_step_px
+            for gx in range(x0, W, grid_step_px):
+                p.drawLine(gx, 0, gx, H)
+            for gy in range(y0, H, grid_step_px):
+                p.drawLine(0, gy, W, gy)
+
+        # ── Mesafe halkaları ──
+        p.setBrush(Qt.NoBrush)
+        for r_m in [2.5, 5.0, 7.5, 10.0, 15.0]:
+            r_px = int(r_m * scale)
+            # 2.3m engel halkası kırmızı kesik çizgi
+            if abs(r_m - self.ENGEL_MESAFE) < 0.5:
+                p.setPen(QPen(QColor(180, 60, 60), 1, Qt.DashLine))
+            else:
+                p.setPen(QPen(QColor(40, 80, 40), 1))
+            p.drawEllipse(cx - r_px, cy - r_px, r_px * 2, r_px * 2)
+            p.setPen(QColor(80, 120, 80))
+            p.setFont(QFont("Courier New", 7))
+            p.drawText(cx + r_px + 2, cy - 2, f"{r_m:.0f}m")
+
+        # 2.3m halkasını ayrıca çiz (halka listesinde tam 2.5 var, 2.3 yok)
+        r_engel_px = int(self.ENGEL_MESAFE * scale)
+        p.setPen(QPen(QColor(180, 60, 60), 1, Qt.DashLine))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(cx - r_engel_px, cy - r_engel_px, r_engel_px * 2, r_engel_px * 2)
+        p.setPen(QColor(180, 60, 60))
+        p.setFont(QFont("Courier New", 7))
+        p.drawText(cx + r_engel_px + 2, cy + 10, f"{self.ENGEL_MESAFE}m")
+
+        # ── Yatay / dikey eksen ──
+        p.setPen(QPen(QColor(30, 70, 30), 1))
+        p.drawLine(cx, 0, cx, H)
+        p.drawLine(0, cy, W, cy)
+
+        # ── Engel koni ──
+        cone_color = QColor(220, 30, 30) if self._obstacle else QColor(120, 30, 30)
+        cone_color.setAlpha(50 if self._obstacle else 25)
+        p.setBrush(QBrush(cone_color))
+        p.setPen(Qt.NoPen)
+        half_a = self.ENGEL_ACIKLIK
+        pts_cone = [QPointF(cx, cy)]
+        r_cone = self.ENGEL_MESAFE * scale
+        for deg in range(int(-half_a), int(half_a) + 1, 2):
+            rad = math.radians(deg - 90)
+            pts_cone.append(QPointF(cx + r_cone * math.cos(rad),
+                                    cy + r_cone * math.sin(rad)))
+        p.drawPolygon(QPolygonF(pts_cone))
+
+        # ── Noktalar — yüksekliğe göre renkli ──
+        raw = self._points[-self.POINT_LIMIT:]
+        if raw:
+            p.setPen(Qt.NoPen)
+            for x, y, z in raw:
+                sx = cx - y * scale
+                sy = cy - x * scale
+                if not (0 <= sx <= W and 0 <= sy <= H):
+                    continue
+                col = self._z_to_color(z, self.Z_MIN, self.Z_MAX)
+                col.setAlpha(220)
+                # Yakın noktalar biraz daha büyük
+                dist = math.hypot(x, y)
+                radius = 2.2 if dist < 5 else 1.5
+                p.setBrush(QBrush(col))
+                p.drawEllipse(QPointF(sx, sy), radius, radius)
+        else:
+            p.setPen(QColor(60, 100, 60))
+            p.setFont(QFont(T.SANS, 9))
+            p.drawText(0, 0, W, H, Qt.AlignCenter, "Lidar verisi bekleniyor…")
+
+        # ── Araç (beyaz daire + ok) ──
+        p.setBrush(QBrush(QColor(200, 200, 200)))
+        p.setPen(QPen(QColor(255, 255, 255), 1))
+        p.drawEllipse(QPointF(cx, cy), 5, 5)
+        p.setPen(QPen(QColor(255, 255, 255), 2))
+        p.drawLine(cx, cy, cx, cy - 20)
+        p.drawLine(cx, cy - 20, cx - 5, cy - 13)
+        p.drawLine(cx, cy - 20, cx + 5, cy - 13)
+
+        # ── Renk skalası (legend) ──
+        leg_x, leg_y, leg_w, leg_h = W - 18, 10, 10, H - 60
+        for i in range(leg_h):
+            t = 1.0 - i / leg_h
+            z_val = self.Z_MIN + t * (self.Z_MAX - self.Z_MIN)
+            col = self._z_to_color(z_val, self.Z_MIN, self.Z_MAX)
+            p.setPen(QPen(col, 1))
+            p.drawLine(leg_x, leg_y + i, leg_x + leg_w, leg_y + i)
+        p.setPen(QColor(150, 150, 150))
+        p.setFont(QFont("Courier New", 6))
+        p.drawText(leg_x - 14, leg_y + 4,      f"{self.Z_MAX:+.0f}m")
+        p.drawText(leg_x - 14, leg_y + leg_h,  f"{self.Z_MIN:+.0f}m")
+
+        # ── Engel uyarı çerçevesi ──
+        if self._obstacle:
+            p.setPen(QPen(QColor(255, 40, 40), 3))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(3, 3, W - 6, H - 6)
+            p.setFont(QFont(T.SANS, 10, QFont.Bold))
+            p.setPen(QColor(255, 60, 60))
+            p.drawText(0, 6, W, 24, Qt.AlignCenter,
+                       f"⚠  ENGEL — {self.ENGEL_MESAFE}m İÇİNDE!")
+
+
+# ══════════════════════════════════════════════════════
+#  LİDAR THREAD — ROS /rslidar_points PointCloud2
+# ══════════════════════════════════════════════════════
+class LidarThread(QThread):
+    """
+    ROS master'a bağlanır, /rslidar_points topic'ini subscribe eder ve
+    her mesajdan (x, y, z) nokta listesi çıkarıp points sinyali ile gönderir.
+    ROS kurulu değilse simülasyon modunda çalışır.
+    """
+    points  = pyqtSignal(list)   # list[tuple[float,float,float]]  (x,y,z)
+    log     = pyqtSignal(str, str)
+
+    def __init__(self):
+        super().__init__()
+        self._run = True
+
+    def run(self):
+        try:
+            import rospy
+            from sensor_msgs.msg import PointCloud2
+            import sensor_msgs.point_cloud2 as pc2
+
+            rospy.init_node("launcher_lidar_listener", anonymous=True, disable_signals=True)
+            self.log.emit("Lidar: /rslidar_points bekleniyor…", T.AMBER)
+
+            buf = []
+            lock = threading.Lock()
+
+            def _cb(msg):
+                pts = []
+                try:
+                    for pt in pc2.read_points(msg, field_names=("x", "y", "z"),
+                                              skip_nans=True):
+                        pts.append((float(pt[0]), float(pt[1]), float(pt[2])))
+                except Exception:
+                    pass
+                with lock:
+                    buf.clear(); buf.extend(pts)
+
+            rospy.Subscriber("/rslidar_points", PointCloud2, _cb,
+                             queue_size=1, buff_size=2**24)
+            self.log.emit("Lidar: Subscribe edildi (/rslidar_points)", T.GREEN)
+
+            rate = rospy.Rate(15)
+            while self._run and not rospy.is_shutdown():
+                with lock:
+                    snapshot = list(buf)
+                if snapshot:
+                    self.points.emit(snapshot)
+                rate.sleep()
+
+        except ImportError:
+            # ROS yok — gerçekçi nokta bulutu simülasyonu
+            self.log.emit("rospy bulunamadı — Lidar simülasyon modunda.", T.AMBER)
+            import random, time
+            t0 = time.time()
+            while self._run:
+                t = time.time() - t0
+                sim_pts = []
+                # Zemin katmanı (z ≈ -0.3)
+                for _ in range(400):
+                    ang = random.uniform(-math.pi, math.pi)
+                    dist = random.uniform(0.5, 14.0)
+                    x = dist * math.cos(ang)
+                    y = dist * math.sin(ang)
+                    z = random.gauss(-0.3, 0.08)
+                    sim_pts.append((x, y, z))
+                # Çevre nesneleri (duvarlar, bitkiler — çeşitli yükseklikler)
+                for _ in range(120):
+                    ang = random.uniform(-math.pi, math.pi)
+                    dist = random.uniform(6.0, 13.0)
+                    x = dist * math.cos(ang)
+                    y = dist * math.sin(ang)
+                    z = random.uniform(-0.2, 2.5)
+                    sim_pts.append((x, y, z))
+                # Zaman zaman önde engel simüle et
+                if math.sin(t * 0.4) > 0.5:
+                    for _ in range(20):
+                        ang = random.uniform(-0.25, 0.25)
+                        dist = random.uniform(0.9, 2.0)
+                        x = dist * math.cos(ang)
+                        y = dist * math.sin(ang)
+                        z = random.uniform(0.0, 1.8)
+                        sim_pts.append((x, y, z))
+                self.points.emit(sim_pts)
+                time.sleep(0.07)
+
+        except Exception as e:
+            self.log.emit(f"Lidar hata: {e}", T.RED)
+
+    def stop(self):
+        self._run = False
+        try:
+            import rospy
+            rospy.signal_shutdown("launcher kapatıldı")
+        except Exception:
+            pass
+
+
+class ZedThread(QThread):
+    """
+    Açılışta seri numarası ZED_SERIAL_NO olan kameraya doğrudan bağlanır.
+    pyzed kurulu değilse veya kamera bulunamazsa sadece log basar, webcam AÇMAZ.
+    """
+    frame   = pyqtSignal(bytes)   # JPEG bytes
+    log     = pyqtSignal(str, str)
+
+    ZED_SERIAL_NO = 14913510
+
+    def __init__(self):
+        super().__init__()
+        self._run = True
+
+    def run(self):
+        import time
+        try:
+            import pyzed.sl as sl
+        except ImportError:
+            self.log.emit("pyzed kurulu değil — ZED başlatılamadı.", T.RED)
+            return
+
+        zed = sl.Camera()
+
+        # Doğru bağlantı yöntemi: InputType üzerinden serial no ile
+        input_type = sl.InputType()
+        input_type.set_from_serial_number(self.ZED_SERIAL_NO)
+
+        init_params = sl.InitParameters(input_t=input_type)
+        init_params.camera_resolution = sl.RESOLUTION.HD720
+        init_params.camera_fps = 30
+        init_params.coordinate_units = sl.UNIT.METER
+
+        self.log.emit(f"ZED #{self.ZED_SERIAL_NO} bağlanıyor…", T.AMBER)
+        err = zed.open(init_params)
+        if err != sl.ERROR_CODE.SUCCESS:
+            self.log.emit(f"ZED #{self.ZED_SERIAL_NO} açılamadı: {err}", T.RED)
+            return
+
+        cam_info = zed.get_camera_information()
+        self.log.emit(
+            f"ZED #{self.ZED_SERIAL_NO} bağlandı ✓  "
+            f"(HD720 30fps  FW:{cam_info.camera_firmware_version})", T.GREEN)
+
+        image_zed = sl.Mat()
+
+        try:
+            import cv2
+            while self._run:
+                if zed.grab() == sl.ERROR_CODE.SUCCESS:
+                    zed.retrieve_image(image_zed, sl.VIEW.LEFT)
+                    frame = image_zed.get_data()
+                    if frame.shape[2] == 4:
+                        frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+                    # Sabit 640x360 — widget boyutundan bağımsız
+                    disp = cv2.resize(frame, (640, 360))
+                    ret, buf = cv2.imencode('.jpg', disp,
+                                           [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                    if ret:
+                        self.frame.emit(bytes(buf))
+                else:
+                    time.sleep(0.01)
+        except Exception as e:
+            self.log.emit(f"ZED okuma hatası: {e}", T.RED)
+        finally:
+            zed.close()
+            self.log.emit("ZED kamera kapatıldı.", T.MUTED)
+
+    def stop(self):
+        self._run = False
+
+
+class ProcThread(QThread):
+    out  = pyqtSignal(str, str)
+    fb   = pyqtSignal(str, str)
+    done = pyqtSignal()
+    def __init__(self, script, gps, ip, port):
+        super().__init__()
+        self._script=script; self._gps=gps; self._ip=ip; self._port=port; self._proc=None
+    def run(self):
+        env=os.environ.copy()
+        env.update({"GPS_PORT":self._gps or "/dev/ttyACM0","TCP_IP":self._ip,"TCP_PORT":str(self._port)})
+        try:
+            self._proc=subprocess.Popen([sys.executable,self._script],
+                stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=env,bufsize=1)
+            for line in self._proc.stdout:
+                line=line.rstrip()
+                if line.startswith("[FB]"): self.fb.emit(line[4:].strip(), T.AMBER)
+                else: self.out.emit(line, T.MUTED)
+            self._proc.wait()
+        except Exception as e: self.out.emit(str(e), T.RED)
+        finally: self.done.emit()
+    def stop(self):
+        if self._proc and self._proc.poll() is None: self._proc.terminate()
+
+
+# ══════════════════════════════════════════════════════
+#  ANA PENCERE
+# ══════════════════════════════════════════════════════
+class App(QWidget):
+    def __init__(self):
+        super().__init__()
+        self._gps_port = ""; self._tcp_on = False
+        self._tcp_t = self._proc_t = self._gdet = None
+        self._mav_t = None
+        self._lidar_t = None
+        self._zed_t = None
+
+        self.setWindowTitle("Araç Kontrol Paneli")
+        self.setMinimumSize(1280, 780)
+        self.setStyleSheet(f"""
+            QWidget     {{ background:{T.BG0}; color:{T.TEXT}; font-family:{T.SANS}; }}
+            QLabel      {{ color:{T.TEXT}; }}
+            QComboBox   {{ background:{T.BG2}; color:{T.TEXT}; border:1px solid {T.LINE};
+                           border-radius:4px; padding:2px 6px; font-size:11px; }}
+            QComboBox::drop-down {{ border:none; }}
+            QComboBox QAbstractItemView {{ background:{T.BG2}; color:{T.TEXT};
+                selection-background-color:{T.BG3}; border:1px solid {T.LINE}; }}
+            QScrollBar:vertical {{ width:4px; background:{T.BG0}; }}
+            QScrollBar::handle:vertical {{ background:{T.DIM}; border-radius:2px; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height:0; }}
+        """)
+        self._build()
+        self._detect_gps()
+
+    # ──────────────────────────────────────────────────
+    def _build(self):
+        root = QHBoxLayout(self)
+        root.setContentsMargins(10,10,10,10)
+        root.setSpacing(8)
+
+        # ══ SOL SÜTUN ══
+        L = QVBoxLayout(); L.setSpacing(7)
+        root.addLayout(L, 3)
+
+        # Başlık
+        title = QLabel("ARAÇ KONTROL")
+        title.setAlignment(Qt.AlignCenter)
+        title.setStyleSheet(f"color:{T.TEXT}; font-size:13px; font-weight:bold; letter-spacing:2px;")
+        L.addWidget(title)
+        L.addWidget(hdiv())
+
+        # GPS satırı
+        gr = QHBoxLayout(); gr.setSpacing(5)
+        gr.addWidget(self._muted("GPS"))
+        self.gps_cb = QComboBox(); self.gps_cb.setMinimumWidth(130)
+        self._fill_ports(); gr.addWidget(self.gps_cb)
+        self.det_btn = CtrlBtn("Bul", T.GREEN)
+        self.det_btn.clicked.connect(self._detect_gps); gr.addWidget(self.det_btn)
+        gr.addStretch()
+        self.gps_dot = Dot(); gr.addWidget(self.gps_dot)
+        L.addLayout(gr)
+
+        # TCP satırı
+        tr = QHBoxLayout(); tr.setSpacing(5)
+        tr.addWidget(self._muted("TCP"))
+        self.ip_cb = QComboBox(); self.ip_cb.setEditable(True); self.ip_cb.setMinimumWidth(140)
+        self.ip_cb.addItems(["192.168.1.126","192.168.1.213"]); tr.addWidget(self.ip_cb)
+        self.port_cb = QComboBox(); self.port_cb.setEditable(True); self.port_cb.setFixedWidth(65)
+        self.port_cb.addItem("12345"); tr.addWidget(self.port_cb)
+        tr.addStretch()
+        self.tcp_btn = CtrlBtn("Bağlan", T.BLUE)
+        self.tcp_btn.clicked.connect(self._toggle_tcp); tr.addWidget(self.tcp_btn)
+        self.tcp_dot = Dot(); tr.addWidget(self.tcp_dot)
+        L.addLayout(tr)
+        L.addWidget(hdiv())
+
+        # Mod butonları (2+1)
+        row1 = QHBoxLayout(); row1.setSpacing(6)
+        self.btn_rec  = ModeBtn("KAYIT MODU",    "ikili.py · GPS kayıt + GPKG", T.GREEN)
+        self.btn_auto = ModeBtn("OTONOM SÜRÜŞ",  "main.py · Waypoint + direksiyon", T.BLUE)
+        self.btn_rec.clicked.connect(lambda: self._run("ikili.py"))
+        self.btn_auto.clicked.connect(lambda: self._run("main.py"))
+        row1.addWidget(self.btn_rec); row1.addWidget(self.btn_auto)
+        L.addLayout(row1)
+
+        row2 = QHBoxLayout(); row2.setSpacing(6)
+        self.btn_zed  = ModeBtn("ZED VİDEO",    "zed_record.py · Kamera kaydı", T.AMBER)
+        self.btn_zed.clicked.connect(lambda: self._run("zed_record.py"))
+        row2.addWidget(self.btn_zed)
+        self.stop_btn = QPushButton("■  DURDUR")
+        self.stop_btn.setEnabled(False); self.stop_btn.setFixedHeight(62)
+        self.stop_btn.setStyleSheet(f"""
+            QPushButton {{ background:{T.RED}15; color:{T.RED}; border:1px solid {T.RED}50;
+                border-radius:6px; font-size:12px; font-weight:bold; font-family:{T.SANS}; }}
+            QPushButton:hover   {{ background:{T.RED}28; border-color:{T.RED}aa; }}
+            QPushButton:pressed {{ background:{T.RED}40; }}
+            QPushButton:disabled{{ color:{T.DIM}; border-color:{T.LINE}; background:{T.BG1}; }}
+        """)
+        self.stop_btn.clicked.connect(self._stop)
+        row2.addWidget(self.stop_btn)
+        L.addLayout(row2)
+        L.addWidget(hdiv())
+
+        # Lidar ekranı
+        L.addWidget(sec_label("LİDAR RADAR"))
+        self.lidar_view = LidarView()
+        self.lidar_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.lidar_view.obstacle_changed.connect(self._on_lidar_obstacle)
+        L.addWidget(self.lidar_view, 1)
+
+        # Engel durum etiketi
+        self.lidar_status = QLabel("● Lidar başlatılıyor…")
+        self.lidar_status.setAlignment(Qt.AlignCenter)
+        self.lidar_status.setStyleSheet(f"color:{T.MUTED}; font-size:10px;")
+        L.addWidget(self.lidar_status)
+        L.addWidget(hdiv())
+
+        # Log
+        log_hdr = QHBoxLayout()
+        log_hdr.addWidget(sec_label("SİSTEM LOG"))
+        log_hdr.addStretch()
+        log_hdr.addWidget(sec_label("ARAÇ FB"))
+        L.addLayout(log_hdr)
+        lr = QHBoxLayout(); lr.setSpacing(6)
+        self.sys_log = LogBox(100); self.fb_log = LogBox(100)
+        lr.addWidget(self.sys_log); lr.addWidget(self.fb_log)
+        L.addLayout(lr)
+
+        self.status_bar = QLabel("Hazır")
+        self.status_bar.setStyleSheet(f"color:{T.MUTED}; font-size:10px;")
+        self.status_bar.setAlignment(Qt.AlignRight)
+        L.addWidget(self.status_bar)
+
+        # ══ ORTA SÜTUN — GPS / RTK ══
+        root.addWidget(vdiv())
+        M = QVBoxLayout(); M.setSpacing(6)
+        root.addLayout(M, 3)
+
+        # Başlık + durum
+        mh = QHBoxLayout()
+        mh.addWidget(sec_label("GPS / RTK"))
+        mh.addStretch()
+        self.gps_status = Dot()
+        mh.addWidget(self.gps_status)
+        M.addLayout(mh)
+        M.addWidget(hdiv())
+
+        # Konum kartları
+        M.addWidget(sec_label("KONUM"))
+        g1 = QGridLayout(); g1.setSpacing(4)
+        self.c_lat  = Card("Enlem"); self.c_lon = Card("Boylam")
+        self.c_alt  = Card("İrtifa (m)"); self.c_spd = Card("Hız (m/s)")
+        self.c_sats = Card("Uydu"); self.c_hdop = Card("HDOP")
+        g1.addWidget(self.c_lat,  0,0,1,2); g1.addWidget(self.c_lon,  1,0,1,2)
+        g1.addWidget(self.c_alt,  2,0);     g1.addWidget(self.c_spd,  2,1)
+        g1.addWidget(self.c_sats, 3,0);     g1.addWidget(self.c_hdop, 3,1)
+        M.addLayout(g1)
+        M.addWidget(hdiv())
+
+        # RTK kartları
+        M.addWidget(sec_label("RTK DÜZELTME"))
+        g2 = QGridLayout(); g2.setSpacing(4)
+        self.c_fix  = Card("Fix Tipi"); self.c_herr = Card("Yatay Hata (m)")
+        self.c_verr = Card("Dikey Hata (m)"); self.c_vdop = Card("VDOP")
+        g2.addWidget(self.c_fix,  0,0,1,2)
+        g2.addWidget(self.c_herr, 1,0); g2.addWidget(self.c_verr, 1,1)
+        g2.addWidget(self.c_vdop, 2,0)
+        M.addLayout(g2)
+        M.addWidget(hdiv())
+
+        # Sparkline + istatistik
+        M.addWidget(sec_label("YATAY HATA GEÇMİŞİ"))
+        self.spark = Spark(T.BLUE, 36)
+        M.addWidget(self.spark)
+        g3 = QGridLayout(); g3.setSpacing(4)
+        self.c_dnow=Card("Anlık (m)"); self.c_davg=Card("Ort (m)")
+        self.c_dmax=Card("Maks (m)"); self.c_dstd=Card("Std (m)")
+        g3.addWidget(self.c_dnow,0,0); g3.addWidget(self.c_davg,0,1)
+        g3.addWidget(self.c_dmax,1,0); g3.addWidget(self.c_dstd,1,1)
+        M.addLayout(g3)
+        M.addWidget(hdiv())
+
+        # Pusula + attitude
+        M.addWidget(sec_label("YÖN / ATTITUDE"))
+        ca = QHBoxLayout(); ca.setSpacing(8)
+        self.compass = Compass(); ca.addWidget(self.compass)
+        g4 = QGridLayout(); g4.setSpacing(4)
+        self.c_hdg=Card("Heading °"); self.c_pitch=Card("Pitch °"); self.c_roll=Card("Roll °")
+        g4.addWidget(self.c_hdg,  0,0,1,2)
+        g4.addWidget(self.c_pitch,1,0); g4.addWidget(self.c_roll,1,1)
+        ca.addLayout(g4)
+        M.addLayout(ca)
+        M.addWidget(hdiv())
+
+        # Veri kaydet butonu
+        self.save_btn = CtrlBtn("▼  VERİ KAYDI (.txt)", T.GREEN, 30)
+        self.save_btn.setEnabled(False)
+        self.save_btn.clicked.connect(self._save_txt)
+        M.addWidget(self.save_btn)
+        self.save_lbl = QLabel("")
+        self.save_lbl.setStyleSheet(f"color:{T.MUTED}; font-size:9px;")
+        self.save_lbl.setAlignment(Qt.AlignCenter)
+        M.addWidget(self.save_lbl)
+        
+        # ZED Kamera — Orta Sütuna, SABİT yükseklik (büyümez)
+        M.addWidget(sec_label(f"ZED KAMERASl  #{ZedThread.ZED_SERIAL_NO}"))
+        self.zed = QLabel(f"ZED #{ZedThread.ZED_SERIAL_NO}\nBağlanıyor…")
+        self.zed.setAlignment(Qt.AlignCenter)
+        self.zed.setFixedHeight(180)           # sabit — asla büyümez
+        self.zed.setMinimumWidth(240)
+        self.zed.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.zed.setStyleSheet(
+            f"background:{T.BG1}; color:{T.MUTED}; border:1px solid {T.LINE}; border-radius:4px;")
+        M.addWidget(self.zed)
+        
+        M.addStretch()
+
+        # ══ SAĞ SÜTUN — Grafikler + IMU + ZED ══
+        root.addWidget(vdiv())
+        R = QVBoxLayout(); R.setSpacing(6)
+        root.addLayout(R, 4)
+
+        R.addWidget(sec_label("CANLI TELEMETRİ"))
+        cg = QGridLayout(); cg.setSpacing(5)
+        self.ch_pitch = Chart("Pitch °",   "°", T.PINK)
+        self.ch_roll  = Chart("Roll °",    "°", T.AMBER)
+        self.ch_spd   = Chart("Hız m/s",   " m/s", T.BLUE)
+        self.ch_alt   = Chart("Rakım m",   " m",   T.TEAL)
+        cg.addWidget(self.ch_pitch, 0,0); cg.addWidget(self.ch_roll,  0,1)
+        cg.addWidget(self.ch_spd,   1,0); cg.addWidget(self.ch_alt,   1,1)
+        R.addLayout(cg, 3)
+        R.addWidget(hdiv())
+        
+        # AI LLM Chat Log Screen
+        R.addWidget(sec_label("AI CO-PILOT AĞI (LLM)"))
+        self.ai_log = LogBox(0) # esnek yükseklik
+        self.ai_log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.ai_log.setStyleSheet(f"""
+            QTextEdit {{ background:{T.BG1}; color:{T.PURPLE};
+                border:1px solid {T.LINE}; border-radius:4px;
+                padding:8px; font-family:{T.SANS}; font-size:11px; }}
+            QScrollBar:vertical {{ width:4px; background:{T.BG0}; }}
+            QScrollBar::handle:vertical {{ background:{T.DIM}; border-radius:2px; }}
+        """)
+        self.ai_log.log("Sistem başlatıldı. LLM veri akışı bekleniyor...", T.MUTED)
+        R.addWidget(self.ai_log, 2)
+
+        R.addWidget(hdiv())
+
+        # IMU tablosu
+        self.imu = ImuTable()
+        self.imu.imu_sig.connect(self._on_imu)
+        R.addWidget(self.imu, 1)
+
+        # ZED kamera thread — açılışta #14913510 kameraya otomatik bağlanır
+        self._zed_t = ZedThread()
+        self._zed_t.frame.connect(self._on_zed)
+        self._zed_t.log.connect(self.sys_log.log)
+        self._zed_t.start()
+
+        # Lidar thread — uygulama açılışında otomatik başlar
+        self._lidar_t = LidarThread()
+        self._lidar_t.points.connect(self.lidar_view.update_points)
+        self._lidar_t.log.connect(self.sys_log.log)
+        self._lidar_t.start()
+
+    # ──────────────────────────────────────────────────
+    def _muted(self, t):
+        l = QLabel(t); l.setStyleSheet(f"color:{T.MUTED}; font-size:11px;"); return l
+
+    def _fill_ports(self):
+        self.gps_cb.clear(); seen=set()
+        for p in serial.tools.list_ports.comports():
+            seen.add(p.device); self.gps_cb.addItem(p.device)
+        for g in glob.glob("/dev/ttyACM*")+glob.glob("/dev/ttyUSB*"):
+            if g not in seen: self.gps_cb.addItem(g)
+        if self.gps_cb.count()==0: self.gps_cb.addItem("/dev/ttyACM0")
+
+    def _set_btns(self, enabled):
+        for b in [self.btn_rec, self.btn_auto, self.btn_zed]: b.setEnabled(enabled)
+        self.stop_btn.setEnabled(not enabled)
+
+    # ── GPS ───────────────────────────────────────────
+    def _detect_gps(self):
+        self.det_btn.setEnabled(False)
+        self.gps_dot.update("Taranıyor…", T.AMBER)
+        self._fill_ports()
+        self._gdet = GpsDetect()
+        self._gdet.found.connect(self._on_gps)
+        self._gdet.log.connect(self.sys_log.log)
+        self._gdet.start()
+
+    def _on_gps(self, port):
+        self.det_btn.setEnabled(True)
+        if port:
+            self._gps_port = port
+            idx = self.gps_cb.findText(port)
+            if idx>=0: self.gps_cb.setCurrentIndex(idx)
+            else: self.gps_cb.insertItem(0,port); self.gps_cb.setCurrentIndex(0)
+            self.gps_dot.update(port, T.GREEN)
+            self._start_mav(port)
+        else:
+            self.gps_dot.update("Bulunamadı", T.RED)
+
+    def _start_mav(self, port):
+        if self._mav_t: self._mav_t.stop()
+        self.gps_status.update("Bağlanıyor…", T.AMBER)
+        self._mav_t = MavThread(port)
+        self._mav_t.data.connect(self._on_gps_data)
+        self._mav_t.log.connect(self.sys_log.log)
+        self._mav_t.start()
+
+    def _on_gps_data(self, d):
+        self._last_gps = d
+        fix_lbl, fix_col = T.fix(d.get("fix_type",0))
+        sats = d.get("sats",0)
+        self.gps_status.update(
+            f"{fix_lbl} · {sats} uydu" if sats else "Sinyal yok",
+            fix_col if sats else T.RED)
+
+        self.c_lat.set(f"{d['lat']:.7f}"); self.c_lon.set(f"{d['lon']:.7f}")
+        self.c_alt.set(f"{d['alt']:.2f}"); self.c_spd.set(f"{d['spd']:.2f}")
+        self.c_sats.set(str(sats))
+        hdop=d.get("hdop",0)
+        self.c_hdop.set(f"{hdop:.2f}", T.GREEN if hdop<1.5 else T.AMBER if hdop<3 else T.RED)
+        self.c_fix.set(fix_lbl, fix_col)
+        herr=d.get("herr",0); verr=d.get("verr",0)
+        self.c_herr.set(f"{herr:.3f}", T.GREEN if herr<0.05 else T.AMBER if herr<1 else T.RED)
+        self.c_verr.set(f"{verr:.3f}")
+        self.c_vdop.set(f"{d.get('vdop',0):.2f}")
+
+        self.spark.push(herr)
+        st=self.spark.stats()
+        self.c_dnow.set(f"{st['now']:.3f}"); self.c_davg.set(f"{st['avg']:.3f}")
+        self.c_dmax.set(f"{st['max']:.3f}"); self.c_dstd.set(f"{st['std']:.3f}")
+
+        hdg=d.get("hdg",0)
+        self.compass.set(hdg); self.c_hdg.set(f"{hdg:.1f}")
+        self.c_pitch.set(f"{d.get('pitch',0):.1f}")
+        self.c_roll.set(f"{d.get('roll',0):.1f}")
+
+        self.ch_spd.push(d["spd"]); self.ch_alt.push(d["alt"])
+        self.save_btn.setEnabled(True)
+
+    def _on_imu(self, pitch, roll):
+        self.ch_pitch.push(pitch); self.ch_roll.push(roll)
+
+    # ── TCP ───────────────────────────────────────────
+    def _toggle_tcp(self):
+        if self._tcp_on:
+            if self._tcp_t: self._tcp_t.stop(); self._tcp_t=None
+            self._tcp_on=False; self.tcp_btn.setText("Bağlan")
+            self.tcp_dot.update("Bağlı Değil", T.MUTED)
+            self.sys_log.log("TCP kesildi.", T.RED)
+        else:
+            ip=self.ip_cb.currentText().strip()
+            port=int(self.port_cb.currentText().strip() or 12345)
+            self.tcp_btn.setEnabled(False)
+            self.tcp_dot.update("Bağlanıyor…", T.AMBER)
+            self._tcp_t=TcpThread(ip,port)
+            self._tcp_t.status.connect(self._on_tcp)
+            self._tcp_t.start()
+
+    def _on_tcp(self, ok, msg):
+        self.tcp_btn.setEnabled(True)
+        if ok:
+            self._tcp_on=True; self.tcp_btn.setText("Kes")
+            self.tcp_dot.update("Bağlı", T.GREEN)
+        else:
+            self.tcp_dot.update("Başarısız", T.RED)
+        self.sys_log.log(msg, T.GREEN if ok else T.RED)
+
+    # ── Script ───────────────────────────────────────
+    def _run(self, script):
+        if self._proc_t and self._proc_t.isRunning():
+            self.sys_log.log("Önce durdurun!", T.RED); return
+        gps=self.gps_cb.currentText() or self._gps_port or "/dev/ttyACM0"
+        ip=self.ip_cb.currentText().strip()
+        port=int(self.port_cb.currentText().strip() or 12345)
+        self.sys_log.log(f"▶ {script}  GPS:{gps}", T.BLUE)
+        self._set_btns(False); self.status_bar.setText(f"Çalışıyor: {script}")
+        self._proc_t=ProcThread(script,gps,ip,port)
+        self._proc_t.out.connect(self.sys_log.log)
+        self._proc_t.fb.connect(self.fb_log.log)
+        self._proc_t.fb.connect(lambda m,_: self.imu.parse(m))
+        self._proc_t.done.connect(self._on_done)
+        self._proc_t.start()
+
+    def _stop(self):
+        if self._proc_t: self._proc_t.stop(); self.sys_log.log("Durduruldu.", T.AMBER)
+
+    def _on_done(self):
+        self._set_btns(True); self.status_bar.setText("Hazır")
+        self.sys_log.log("Tamamlandı.", T.GREEN)
+
+    # ── Veri kaydet ──────────────────────────────────
+    def _save_txt(self):
+        d = getattr(self, "_last_gps", None)
+        if not d: return
+        now = datetime.datetime.now()
+        fix_lbl, _ = T.fix(d.get("fix_type",0))
+        fname = now.strftime("gps_kayit_%Y%m%d_%H%M%S.txt")
+        path  = os.path.join(os.path.dirname(os.path.abspath(__file__)), fname)
+        st = self.spark.stats()
+        lines=[
+            "="*52, "  GPS / RTK VERİ KAYDI",
+            f"  Tarih  : {now.strftime('%d.%m.%Y')}",
+            f"  Saat   : {now.strftime('%H:%M:%S')}",
+            "="*52, "",
+            "[KONUM]",
+            f"  Enlem        : {d['lat']:.7f}°",
+            f"  Boylam       : {d['lon']:.7f}°",
+            f"  İrtifa       : {d['alt']:.2f} m",
+            f"  Hız          : {d['spd']:.2f} m/s",
+            "", "[GPS KALİTESİ]",
+            f"  Uydu         : {d.get('sats','—')}",
+            f"  Fix          : {fix_lbl}",
+            f"  HDOP         : {d.get('hdop',0):.2f}",
+            f"  VDOP         : {d.get('vdop',0):.2f}",
+            "", "[RTK HATA]",
+            f"  Yatay        : {d.get('herr',0):.3f} m",
+            f"  Dikey        : {d.get('verr',0):.3f} m",
+            "", "[SAPMA (son 80 örnek)]",
+            f"  Anlık        : {st['now']:.3f} m",
+            f"  Ortalama     : {st['avg']:.3f} m",
+            f"  Maksimum     : {st['max']:.3f} m",
+            f"  Std Sapma    : {st['std']:.3f} m",
+            "", "[ATTITUDE]",
+            f"  Heading      : {d.get('hdg',0):.1f}°",
+            f"  Pitch        : {d.get('pitch',0):.1f}°",
+            f"  Roll         : {d.get('roll',0):.1f}°",
+            "", "="*52,
+        ]
+        try:
+            with open(path,"w",encoding="utf-8") as f: f.write("\n".join(lines))
+            self.save_lbl.setText(f"✓ {fname}")
+            self.save_lbl.setStyleSheet(f"color:{T.GREEN}; font-size:9px;")
+            self.sys_log.log(f"Kaydedildi → {path}", T.GREEN)
+        except Exception as e:
+            self.save_lbl.setText("Kayıt hatası!")
+            self.save_lbl.setStyleSheet(f"color:{T.RED}; font-size:9px;")
+        QTimer.singleShot(5000, lambda: self.save_lbl.setText(""))
+
+    # ── UDP kareler ───────────────────────────────────
+    def _on_lidar_obstacle(self, detected: bool):
+        if detected:
+            self.lidar_status.setText(f"⚠ ENGEL TESPİT EDİLDİ — {LidarView.ENGEL_MESAFE}m içinde!")
+            self.lidar_status.setStyleSheet(f"color:{T.RED}; font-size:10px; font-weight:bold;")
+            self.sys_log.log(f"[LİDAR] ENGEL! {LidarView.ENGEL_MESAFE}m yakınında nesne var.", T.RED)
+        else:
+            self.lidar_status.setText("● Yol açık")
+            self.lidar_status.setStyleSheet(f"color:{T.GREEN}; font-size:10px;")
+
+    def _on_zed(self, data):
+        px = QPixmap()
+        if px.loadFromData(data):
+            # widget sabit yükseklikte — pixmap ona sığdırılır, widget büyümez
+            scaled = px.scaled(self.zed.width(), self.zed.height(),
+                               Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self.zed.setPixmap(scaled)
+
+    # ── Kapatma ──────────────────────────────────────
+    def closeEvent(self, e):
+        self._stop()
+        if self._tcp_t:   self._tcp_t.stop()
+        if self._mav_t:   self._mav_t.stop()
+        if self._lidar_t: self._lidar_t.stop()
+        if self._zed_t:   self._zed_t.stop()
+        e.accept()
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    win = App()
+    win.show()
+    sys.exit(app.exec_())
