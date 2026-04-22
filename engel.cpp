@@ -1,320 +1,287 @@
-// B8:D6:1A:43:7A:0A ucube
-#pragma region Kütüphaneler
-#include <stdint.h>
+#include <iostream>
+#include <numeric>
+#include <iomanip>
+#include <chrono>
+#include <stdlib.h>
+#include <vector>
+#include <algorithm>
+// Standard includes
 #include <stdio.h>
 #include <string.h>
-#include <iostream>
-// Araç kontrol sistemiyle haberleşmede kullanılacak kütüphane
-#include <CppLinuxSerial/SerialPort.hpp>
-// Şerit takibi için kullanılacak OpenCV kütüphaneleri
+#include <string>
+
+//tcp
+#include "tcpsocket.hpp"
+#include <queue>
+#include <mutex>
+#include <thread>
+
+// ZED include
+#include <sl/Camera.hpp>
+
+// OpenCV include (for display)
 #include <opencv2/opencv.hpp>
-#include <opencv2/imgcodecs.hpp>
-#include <opencv2/highgui.hpp>
-#include <opencv2/imgproc.hpp>
 
-// Hesaplama gibi işlemlerde kullanılacak kütüphaneler
-#include <iterator>
-#include <sstream>
-#include <fstream>
-#include <chrono>
-#include <list>
-#include <vector>
-#include <iomanip>
-#include <stdlib.h>
-#include <bitset>
-#include <filesystem>
-#include <termios.h>
+#include <functional>
+#include <memory>
 
-//tcp socket kütüphanesi
-#include "/home/legaca/async-tcp/async-sockets/include/tcpsocket.hpp"
-
-using namespace std::chrono;
+using namespace sl;
 using namespace cv;
+using namespace std::chrono_literals;
+using namespace std::chrono;
 using namespace std;
 
-string gonder, serit_gonder;
-bool isConnected = false;
-
-cv::Mat blackFrame;
-
-// map fonksiyonu, kullanımı: mapper(degisken, giris_min, giris_max, cikis_min, cikis_max), integer bir değer döndürür
-int mapper(int x, int in_min, int in_max, int out_min, int out_max)
-{
-    return ((x - in_min) * (out_max - out_min) / (in_max - in_min) + out_min);
-}
-
-// ends_with fonksiyonu, kullanımı: ends_with(string, sonunda olup olmadığı kontrol edilecek değer), bool bir değer döndürür
-inline bool ends_with(std::string const &value, std::string const &ending)
-{
-    if (ending.size() > value.size())
-        return false;
-    return std::equal(ending.rbegin(), ending.rend(), value.rbegin());
-}
-
-#pragma region Variables
-
-// Hesaplama vb. işlerde kullanılacak değişkenler
+InitParameters init_parameters;
 int64_t start, stop;
-int counter, to_send;
-int interval = 600;
-bool to_right, to_left, kavsak, ortala, park_edilebilir, dodge;
-bool ileri, ready, right_lane, left_lane, dur = false;
-char key;
-const int sample_size = 100;
-int minThresh = 150;
-int maxThresh = 255;
+int interval = 1000;
+// Create a ZED Camera object
+sl::Mat image;
+cv::Mat cvImage;
 
-// Şerit takibinde kullanılacak değişkenler
+sl::Mat depth_map_i;
+cv::Mat cvDepthMap_i;
 
-const int frameCenter = 520;
-int linePos, laneCenter, result, mapped_result, durak_counter, durak_timer_start, durak_timer_last, durak_interval, durak_state, laneCenterAvg;
-Point2f Source[] = {Point2f(0, 600), Point2f(1920, 600), Point2f(0, 1080), Point2f(1920, 1080)};
-Point2f Destination[] = {Point2f(480, 0), Point2f(1440, 0), Point2f(480, 1080), Point2f(1440, 1080)};
-cv::Mat frame, rgb, Matrix, framePers, frameGray, frameThresh, frameEdge, frameFinal, frameFinalDupe, ROILane;
-vector<int> histogramLane;
-VideoCapture cap(4);
-const int minLine = 150;
-stringstream ss;
-string obstacle;
-int countersteer, dodgeSteer;
-bool working = true;
-const int minCmd = 1201;
-const int maxCmd = 1400;
-const int roiHeight = 200;
-#pragma endregion
+cv::Mat cvDepthMap;
 
-// Moving average fonksiyonu, şerit takibi verisinin stabil olması için
-template <typename T>
-class MovingAverage
+sl::Mat depth_map;
+cv::Mat obstacleMap;
+std::string pointNumber;
+cv::Scalar pointColor;
+
+int ort_depth = 10; // Her noktada kaç ölçüm yapılacağını belirtir
+int pointCounter = 0;
+
+const int ynoktasi = 50;
+
+std::string distanceText;
+float averageDistance;
+float totalDistance;
+
+const int roi_weight = 1280;
+const int roi_height = 150;
+const int roi_x = 0;
+const int roi_y = 500;
+char key = ' ';
+int kirmizisayac;
+bool isConnected = false;
+string engel_gonder;
+
+std::string mesaj;
+int engelbilgisi_int;
+
+string engelbilgisi; 
+string yakinlik;
+
+sl::Camera zed;
+sl::ERROR_CODE returned_state;
+
+bool isOpen = false;
+
+cv::Scalar yellow = cv::Scalar(0, 255, 255);
+cv::Scalar green = cv::Scalar(0, 255, 0);
+cv::Scalar red = cv::Scalar(0, 0, 255);
+
+std::vector<Scalar> colors = {red};
+
+cv::Scalar target = red;
+cv::Scalar target2 = yellow;
+int serialengel = 14913510;
+int serial2 = 10029681;
+
+void opencamera()
 {
-public:
-    explicit MovingAverage(size_t size) : size_(size) {}
 
-    T Next(T value)
+  init_parameters.camera_resolution = RESOLUTION::HD720; // 1920x1080 1280x720
+  init_parameters.depth_mode = DEPTH_MODE::NEURAL;
+  init_parameters.camera_fps = 30;
+  init_parameters.input.setFromSerialNumber(serialengel); // Set the serial number here
+
+  // Open the camera
+  auto returned_state = zed.open(init_parameters);
+  // Capture new images until 'q' is pressed
+  if (returned_state != ERROR_CODE::SUCCESS)
+  {
+    std::cout << "Camera Open: " << sl::toString(returned_state) << ". Exit program." << std::endl;
+  }
+}
+
+void camsettings()
+{
+  // Retrieve left image
+  zed.retrieveImage(image, VIEW::LEFT);
+  zed.retrieveImage(depth_map_i, VIEW::DEPTH);
+  zed.retrieveMeasure(depth_map, MEASURE::DEPTH);
+
+  cvImage = cv::Mat(image.getHeight(), image.getWidth(), CV_8UC4, image.getPtr<sl::uchar1>(sl::MEM::CPU));
+  cvDepthMap_i = cv::Mat(depth_map_i.getHeight(), depth_map_i.getWidth(), CV_8UC4, depth_map_i.getPtr<sl::uchar1>(sl::MEM::CPU));
+  cvDepthMap = cv::Mat(depth_map.getHeight(), depth_map.getWidth(), CV_32FC1, depth_map.getPtr<sl::uchar1>(sl::MEM::CPU));
+
+  cv::Rect roi(roi_x, roi_y, roi_weight, roi_height); // x,y,w,h
+  obstacleMap = cvDepthMap_i(roi);
+}
+void goruntuler()
+{
+  cv::imshow("Image", cvImage);
+  cv::imshow("Depth Map i", cvDepthMap_i);
+  // cv::imshow("Depth Map", cvDepthMap);
+  // cv::imshow("Obstacle Map", obstacleMap);
+}
+void points()
+{
+  pointCounter = 0;
+  colors.clear();
+
+  for (int i = 400; i < obstacleMap.cols - 400 ; i += 40)
+  {
+    std::vector<float> distances;
+    cv::Point point(i, ynoktasi); // x,y
+    distances.clear();
+
+    for (int j = 0; j < ort_depth; j++)
     {
-        window_.push_back(value);
-        sum_ += value;
-        if (window_.size() > size_)
-        {
-            sum_ -= window_.front();
-            window_.pop_front();
+      float distance = cvDepthMap.at<float>(500, i) / 1000.0f; // y,x // mesafe bilgisini al metreye çevir
+      distances.push_back(distance);
+    }
+
+    // Ortalama mesafeyi hesapla
+    totalDistance = std::accumulate(distances.begin(), distances.end(), 0.0);
+    averageDistance = totalDistance / distances.size();
+    std::stringstream stream;
+    stream << std::fixed << std::setprecision(2) << averageDistance; // 2 ondalık basamağa azalt
+    distanceText = stream.str();
+
+    //pointColor = (averageDistance < 1.0) ? cv::Scalar(0, 0, 255) : cv::Scalar(0, 255, 0);
+    pointColor = (4.0 > averageDistance) ? ((2.5 < averageDistance) ? cv::Scalar(0, 255, 255) : cv::Scalar(0, 0, 255)) : cv::Scalar(0, 255, 0);// furkimaaaaaa
+    cv::circle(obstacleMap, point, 5, pointColor, -1); // image, center, radius, color, thickness
+
+    colors.push_back(pointColor);
+  
+    // Nokta numarasını yazdır
+    pointNumber = std::to_string(pointCounter); 
+
+    cv::putText(obstacleMap, pointNumber, cv::Point(i, ynoktasi + 20), cv::FONT_HERSHEY_SIMPLEX, 0.4, cv::Scalar(0, 0, 255), 1);
+    cv::putText(obstacleMap, distanceText, cv::Point(i, ynoktasi - 20), cv::FONT_HERSHEY_SIMPLEX, 0.4, cv::Scalar(0, 255, 0), 1);
+    pointCounter++; // Nokta sayacını artırynoktasi
+ /*   for (size_t idx = 0; idx < colors.size(); ++idx)
+    {
+        if (colors[idx] == cv::Scalar(0, 0, 255))
+        { 
+          kirmizisayac = idx;
+//          std::cout << "Point " << kirmizisayac << " is red." << std::endl;
         }
-        return sum_ / window_.size();
-    }
-
-private:
-    std::deque<T> window_;
-    T sum_ = 0;
-    size_t size_;
-};
-
-void calculateThreshold(cv::Mat inputFrameGRAY)
-{
-    blackFrame = cv::Mat::zeros(frame.size(), CV_8UC1);
-    if (inputFrameGRAY.channels() != 1)
-    {
-        cerr << "Error: inputFrameGRAY must be a single-channel grayscale image." << endl;
-        return;
-    }
-
-    if (frame.empty())
-    {
-        cerr << "Error: frame is not initialized." << endl;
-        return;
-    }
-
-    vector<int> thresh(frame.size().height);
-    for (int i = 0; i < frame.size().height; i++)
-    {
-        int sumCount = 0;
-        int sumThresh = 0;
-        for (int j = 0; j < frame.size().width; j++)
+        else if(colors[idx] == cv::Scalar(0, 255, 0))
         {
-            Vec3b bgrValue = inputFrameGRAY.at<Vec3b>(i, j);
-            if(inputFrameGRAY.at<uchar>(i, j) > 140){
-                sumThresh += inputFrameGRAY.at<uchar>(i, j);
-                sumCount++;
-            }
+          kirmizisayac = 50;
+    //      std::cout << "Point " << idx << " is red." << std::endl;
+
         }
-        if (sumCount > 0)
-        {
-            thresh[i] = (sumThresh / sumCount);
-        }
-        else
-        {
-            thresh[i] = 0;
-        }
-    }
-    for (int i = 0; i < frame.size().height; i++)
+      // engelbilgisi_int = kirmizisayac;
+    }*/
+
+    goruntuler();
+  }
+
+  // Print which points are red
+}
+
+void gonder()
+{
+  int cnt = count(colors.begin(), colors.end(), target);
+  if (cnt > 0) // bgr
+  {
+    engelbilgisi = "Engel var";
+
+  }
+  else
+  {
+    int cnt2 = count(colors.begin(), colors.end(), target2);
+    if (cnt2 > 0)
     {
-        for (int j = 0; j < frame.size().width; j++)
-        {
-            if (inputFrameGRAY.at<uchar>(i, j) < thresh[i] + 5)
-            {
-                blackFrame.at<uchar>(i, j) = 0;
-            }
-            else
-            {
-                blackFrame.at<uchar>(i, j) = 255;
-            }
-        }
-    }
-    minThresh = sum(thresh)[0] / frame.size().width + 10;
-}
-
-void threshold()
-{
-    cvtColor(frame, frameGray, COLOR_RGB2GRAY);
-    calculateThreshold(frameGray);
-    inRange(blackFrame, 240, 255, frameThresh);
-
-    cv::Mat element = getStructuringElement(MORPH_RECT, Size(5, 5));
-    erode(frameThresh, frameThresh, element);
-    dilate(frameThresh, frameThresh, element);
-
-    Canny(frameGray, frameEdge, 400, 600, 3, false);
-    add(frameThresh, frameEdge, frameFinal);
-    cvtColor(frameFinal, frameFinal, COLOR_GRAY2RGB);
-    cvtColor(frameFinal, frameFinalDupe, COLOR_RGB2BGR);
-}
-
-void histogram()
-{
-    histogramLane.resize(frame.size().width);
-    histogramLane.clear();
-
-    for (int i = 0; i < frame.size().width; i++)
-    {
-        ROILane = frameFinal(cv::Rect(i, roiHeight, 1, 50));
-        divide(255, ROILane, ROILane);
-        histogramLane.push_back((int)(sum(ROILane)[0]));
-    }
-}
-
-void laneFinder()
-{
-    vector<int>::iterator linePtr;
-    linePtr = max_element(histogramLane.begin(), histogramLane.end());
-    linePos = distance(histogramLane.begin(), linePtr);
-
-    line(frame, Point2f(linePos, roiHeight), Point2f(linePos, roiHeight + 50), Scalar(0, 255, 255), 6);
-}
-
-void laneCenterer()
-{
-    laneCenter = linePos - 400;
-
-    MovingAverage<double> avg(sample_size);
-    laneCenterAvg = laneCenter;
-
-    line(frame, Point2f(laneCenterAvg, roiHeight), Point2f(laneCenterAvg, roiHeight + 50), Scalar(255, 255, 0), 5);
-    line(frame, Point2f(frameCenter, roiHeight), Point2f(frameCenter, roiHeight + 50), Scalar(255, 0, 0), 5);
-
-    result = laneCenterAvg - frameCenter;
-
-    // Kritik hata düzeltildi (== yerine =)
-    if (result > 350){result = 350;}
-    if (result < -350){result = -350;}
-
-    mapped_result = mapper(result, -350, 350, minCmd, maxCmd);
-    if (mapped_result < minCmd)
-    {
-        mapped_result = minCmd;
-    }
-    if (mapped_result > maxCmd)
-    {
-        mapped_result = maxCmd;
-    }
-}
-
-void laneDetection()
-{
-    cvtColor(frame, rgb, COLOR_BGR2RGB);
-    threshold();
-    histogram();
-    laneFinder();
-    laneCenterer();
-
-    ss.str(" ");
-    ss.clear();
-    ss << "Result = " << result;
-    putText(frame, ss.str(), Point2f(1, 50), 0, 1, Scalar(0, 0, 255), 2);
-
-    ss.str(" ");
-    ss.clear();
-    ss << "Mapped Result = " << mapped_result;
-    putText(frame, ss.str(), Point2f(1, 150), 0, 1, Scalar(0, 0, 255), 2);
-}
-
-void setup()
-{
-    cap.set(cv::CAP_PROP_FRAME_WIDTH, 1280);
-    cap.set(cv::CAP_PROP_FRAME_HEIGHT, 720);
-    if (!cap.isOpened())
-    {
-        cout << "Can't open camera!" << endl;
+      engelbilgisi = "4 metre";
     }
     else
     {
-        cout << "Camera ready!" << endl;
+      engelbilgisi = "Engel yok";
     }
+  }
+
 }
 
-int main()
-{
-    // TCP Bağlantısı başlat
+void client()
+{   
+	// Initialize socket.
     TCPSocket tcpSocket([](int errorCode, std::string errorMessage){
         cout << "Socket creation error:" << errorCode << " : " << errorMessage << endl;
     });
 
+    // Start receiving from the host.
     tcpSocket.onMessageReceived = [](string message) {
-        cout << "Mesaj alindi: " << message << endl;
+        cout << "Message from the Server: " << message << endl;
     };
-
+    
+    // On socket closed:
     tcpSocket.onSocketClosed = [](int errorCode){
-        cout << "Baglanti kapandi: " << errorCode << endl;
+        cout << "Connection closed: " << errorCode << endl;
         isConnected = false;
     };
 
-    // IP VE PORT BURADA GÜNCELLENDİ
-    tcpSocket.Connect("192.168.1.213", 12345, [&] {
-        cout << "Araca (192.168.1.213) baglanti basarili!" << endl;
+    // Connect to the host.
+    tcpSocket.Connect("localhost", 8888, [&] {
+        cout << "Connected to the server successfully." << endl;
         isConnected = true;
-        tcpSocket.Send("#serit*");
+
+        // Send String:
+        tcpSocket.Send("#engel*");
     },
     [](int errorCode, std::string errorMessage){
+        // CONNECTION FAILED
         cout << errorCode << " : " << errorMessage << endl;
     });
 
-    setup();
-    while (working)
+    // You should do an input loop so the program will not end immediately:
+    // Because socket listenings are non-blocking.
+    //getline(cin, input);
+    engel_gonder = "#" + engelbilgisi + "*";
+    while (engel_gonder != "exit")
     {
-        cap >> frame;
-        laneDetection();
+     // Minimum 500ms delay between each message
+     	returned_state = zed.grab();
 
-        namedWindow("Frame", WINDOW_KEEPRATIO);
-        resizeWindow("Frame", 1280, 720);
-        imshow("Frame", frame);
-
-        namedWindow("Thresh", WINDOW_KEEPRATIO);
-        resizeWindow("Thresh", 1280, 720);
-        imshow("Thresh", frameThresh);
-
-        gonder = "SN" + to_string(mapped_result);
-        serit_gonder = "#" + gonder + "\n*";
-        // Ekrana çok fazla yazı basmaması için aşağıdaki cout'u yoruma alabilirsin
-        // cout << "Gonderilen: " << serit_gonder << endl;
-
-        if (isConnected) {
-            tcpSocket.Send(serit_gonder);
-        }
-
-        if (waitKey(1) == 27)
-        {
-            destroyAllWindows();
-            working = false;
-            return 0;
-        }
+    	if (returned_state == ERROR_CODE::SUCCESS && isConnected)
+    	{
+      		camsettings();
+      		points();
+      		gonder();
+      		engel_gonder = "#" + engelbilgisi + "*";
+      		cout  << engel_gonder + " \n";
+      		tcpSocket.Send(engel_gonder);
+		
+      		waitKey(1);
+      	/*if (key == 27 or key == 113)
+      	{
+        	destroyAllWindows();
+        	working = false; rosdan kalma
+        	exit(1);
+      	}*/
+   	}
+    	//std::this_thread::sleep_for(std::chrono::milliseconds(200)); 
+        tcpSocket.Send(engel_gonder);
+        engel_gonder = engelbilgisi;
     }
-    return 0;
+
+    tcpSocket.Close();
+
+}
+
+int main(int argc, char *argv[])
+{
+  while(1){
+    opencamera();
+    returned_state = zed.grab();
+
+    client();
+    }
+  zed.close();
+ 
+  return 0;
 }

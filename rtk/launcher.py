@@ -14,7 +14,7 @@ import serial.tools.list_ports
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QFrame, QLabel, QPushButton,
-    QComboBox, QTextEdit, QSizePolicy
+    QComboBox, QTextEdit, QSizePolicy, QDoubleSpinBox
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QPointF
 from PyQt5.QtGui import QFont, QPainter, QPen, QColor, QPolygonF, QBrush, QPixmap
@@ -746,40 +746,11 @@ class LidarThread(QThread):
                 rate.sleep()
 
         except ImportError:
-            # ROS yok — gerçekçi nokta bulutu simülasyonu
-            self.log.emit("rospy bulunamadı — Lidar simülasyon modunda.", T.AMBER)
-            import random, time
-            t0 = time.time()
+            # ROS yok — sadece sinyal bekleniyor
+            self.log.emit("rospy bulunamadı — Lidar sinyal bekleniyor.", T.AMBER)
+            import time
             while self._run:
-                t = time.time() - t0
-                sim_pts = []
-                # Zemin katmanı (z ≈ -0.3)
-                for _ in range(400):
-                    ang = random.uniform(-math.pi, math.pi)
-                    dist = random.uniform(0.5, 14.0)
-                    x = dist * math.cos(ang)
-                    y = dist * math.sin(ang)
-                    z = random.gauss(-0.3, 0.08)
-                    sim_pts.append((x, y, z))
-                # Çevre nesneleri (duvarlar, bitkiler — çeşitli yükseklikler)
-                for _ in range(120):
-                    ang = random.uniform(-math.pi, math.pi)
-                    dist = random.uniform(6.0, 13.0)
-                    x = dist * math.cos(ang)
-                    y = dist * math.sin(ang)
-                    z = random.uniform(-0.2, 2.5)
-                    sim_pts.append((x, y, z))
-                # Zaman zaman önde engel simüle et
-                if math.sin(t * 0.4) > 0.5:
-                    for _ in range(20):
-                        ang = random.uniform(-0.25, 0.25)
-                        dist = random.uniform(0.9, 2.0)
-                        x = dist * math.cos(ang)
-                        y = dist * math.sin(ang)
-                        z = random.uniform(0.0, 1.8)
-                        sim_pts.append((x, y, z))
-                self.points.emit(sim_pts)
-                time.sleep(0.07)
+                time.sleep(1.0)
 
         except Exception as e:
             self.log.emit(f"Lidar hata: {e}", T.RED)
@@ -812,7 +783,8 @@ class ZedThread(QThread):
         try:
             import pyzed.sl as sl
         except ImportError:
-            self.log.emit("pyzed kurulu değil — ZED başlatılamadı.", T.RED)
+            self.log.emit("pyzed kurulu değil — webcam ile devam ediliyor.", T.AMBER)
+            self._run_webcam()
             return
 
         zed = sl.Camera()
@@ -861,6 +833,43 @@ class ZedThread(QThread):
             zed.close()
             self.log.emit("ZED kamera kapatıldı.", T.MUTED)
 
+    def _run_webcam(self):
+        """pyzed yoksa standart webcam ile görüntü aktar."""
+        import time
+        try:
+            import cv2
+        except ImportError:
+            self.log.emit("cv2 de bulunamadı — ZED/webcam devre dışı.", T.RED)
+            return
+
+        cap = cv2.VideoCapture(0)
+        if not cap.isOpened():
+            self.log.emit("Webcam bulunamadı — ZED devre dışı.", T.RED)
+            return
+
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        cap.set(cv2.CAP_PROP_FPS, 30)
+        self.log.emit("Webcam açıldı (ZED yokken yedek kaynak).", T.GREEN)
+
+        try:
+            while self._run:
+                ret, frame = cap.read()
+                if not ret:
+                    time.sleep(0.05)
+                    continue
+                disp = cv2.resize(frame, (640, 360))
+                ret2, buf = cv2.imencode('.jpg', disp,
+                                        [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                if ret2:
+                    self.frame.emit(bytes(buf))
+                time.sleep(1 / 30)
+        except Exception as e:
+            self.log.emit(f"Webcam okuma hatası: {e}", T.RED)
+        finally:
+            cap.release()
+            self.log.emit("Webcam kapatıldı.", T.MUTED)
+
     def stop(self):
         self._run = False
 
@@ -900,6 +909,7 @@ class App(QWidget):
         self._mav_t = None
         self._lidar_t = None
         self._zed_t = None
+        self._engel_proc = None   # engel.py subprocess
 
         self.setWindowTitle("Araç Kontrol Paneli")
         self.setMinimumSize(1280, 780)
@@ -1098,6 +1108,39 @@ class App(QWidget):
         self.zed.setStyleSheet(
             f"background:{T.BG1}; color:{T.MUTED}; border:1px solid {T.LINE}; border-radius:4px;")
         M.addWidget(self.zed)
+
+        # Engel Analizi kontrol satırı
+        engel_row = QHBoxLayout(); engel_row.setSpacing(6)
+
+        engel_lbl = QLabel("Engel Mesafesi:")
+        engel_lbl.setStyleSheet(f"color:{T.MUTED}; font-size:10px;")
+        engel_row.addWidget(engel_lbl)
+
+        self.engel_spin = QDoubleSpinBox()
+        self.engel_spin.setRange(0.5, 20.0)
+        self.engel_spin.setSingleStep(0.5)
+        self.engel_spin.setValue(4.0)
+        self.engel_spin.setSuffix(" m")
+        self.engel_spin.setFixedWidth(80)
+        self.engel_spin.setStyleSheet(f"""
+            QDoubleSpinBox {{ background:{T.BG2}; color:{T.TEXT};
+                border:1px solid {T.LINE}; border-radius:4px; padding:2px 4px; font-size:11px; }}
+            QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{ width:16px; }}
+        """)
+        self.engel_spin.valueChanged.connect(self._on_engel_mesafe_changed)
+        engel_row.addWidget(self.engel_spin)
+
+        engel_row.addStretch()
+
+        self.engel_btn = CtrlBtn("▶ Engel Analizi", T.TEAL, 28)
+        self.engel_btn.setCheckable(True)
+        self.engel_btn.toggled.connect(self._toggle_engel)
+        engel_row.addWidget(self.engel_btn)
+
+        self.engel_dot = Dot("Hazır", T.MUTED)
+        engel_row.addWidget(self.engel_dot)
+
+        M.addLayout(engel_row)
         
         M.addStretch()
 
@@ -1149,6 +1192,9 @@ class App(QWidget):
         self._lidar_t.points.connect(self.lidar_view.update_points)
         self._lidar_t.log.connect(self.sys_log.log)
         self._lidar_t.start()
+
+        # engel.py — uygulama açılışında otomatik olarak ayrı pencerede başlar
+        QTimer.singleShot(1500, self._engel_auto_start)
 
     # ──────────────────────────────────────────────────
     def _muted(self, t):
@@ -1337,6 +1383,56 @@ class App(QWidget):
             self.lidar_status.setText("● Yol açık")
             self.lidar_status.setStyleSheet(f"color:{T.GREEN}; font-size:10px;")
 
+    def _engel_auto_start(self):
+        """Uygulama açıldıktan 1.5sn sonra engel.py'yi otomatik başlatır."""
+        self._start_engel_proc()
+
+    def _start_engel_proc(self):
+        """engel.py'yi mevcut mesafe değeriyle subprocess olarak başlatır."""
+        mesafe = self.engel_spin.value()
+        engel_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engel.py")
+        if not os.path.exists(engel_path):
+            self.sys_log.log("engel.py bulunamadı!", T.RED)
+            self.engel_btn.setChecked(False)
+            return
+        try:
+            self._engel_proc = subprocess.Popen(
+                [sys.executable, engel_path, str(mesafe)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            self.engel_dot.update("Çalışıyor", T.GREEN)
+            self.engel_btn.setText("■ Engel Analizi")
+            self.engel_btn.setChecked(True)
+            self.sys_log.log(f"engel.py başlatıldı (eşik: {mesafe:.1f}m)", T.TEAL)
+        except Exception as ex:
+            self.sys_log.log(f"engel.py başlatılamadı: {ex}", T.RED)
+            self.engel_btn.setChecked(False)
+
+    def _stop_engel_proc(self):
+        """Çalışan engel.py sürecini sonlandırır."""
+        if self._engel_proc and self._engel_proc.poll() is None:
+            self._engel_proc.terminate()
+            self._engel_proc = None
+        self.engel_dot.update("Durduruldu", T.MUTED)
+        self.engel_btn.setText("▶ Engel Analizi")
+        self.engel_btn.setChecked(False)
+        self.sys_log.log("engel.py durduruldu.", T.AMBER)
+
+    def _toggle_engel(self, checked):
+        """Buton toggle — bağlıysa kes, değilse başlat."""
+        if checked:
+            self._start_engel_proc()
+        else:
+            self._stop_engel_proc()
+
+    def _on_engel_mesafe_changed(self, val):
+        """Mesafe spinbox değişince çalışan prosesi yeniden başlat."""
+        if self._engel_proc and self._engel_proc.poll() is None:
+            self._engel_proc.terminate()
+            self._engel_proc = None
+            import time; time.sleep(0.1)
+            self._start_engel_proc()
+
     def _on_zed(self, data):
         px = QPixmap()
         if px.loadFromData(data):
@@ -1348,10 +1444,12 @@ class App(QWidget):
     # ── Kapatma ──────────────────────────────────────
     def closeEvent(self, e):
         self._stop()
-        if self._tcp_t:   self._tcp_t.stop()
-        if self._mav_t:   self._mav_t.stop()
-        if self._lidar_t: self._lidar_t.stop()
-        if self._zed_t:   self._zed_t.stop()
+        if self._tcp_t:    self._tcp_t.stop()
+        if self._mav_t:    self._mav_t.stop()
+        if self._lidar_t:  self._lidar_t.stop()
+        if self._zed_t:    self._zed_t.stop()
+        if self._engel_proc and self._engel_proc.poll() is None:
+            self._engel_proc.terminate()
         e.accept()
 
 

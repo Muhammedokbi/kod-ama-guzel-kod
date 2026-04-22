@@ -1,4 +1,0 @@
-/home/lagaca/Desktop/kod-ama-guzel-kod/rtk/GUİ/build/CMakeFiles/RobotaksiMerkezi.dir
-/home/lagaca/Desktop/kod-ama-guzel-kod/rtk/GUİ/build/CMakeFiles/edit_cache.dir
-/home/lagaca/Desktop/kod-ama-guzel-kod/rtk/GUİ/build/CMakeFiles/rebuild_cache.dir
-/home/lagaca/Desktop/kod-ama-guzel-kod/rtk/GUİ/build/CMakeFiles/RobotaksiMerkezi_autogen.dir

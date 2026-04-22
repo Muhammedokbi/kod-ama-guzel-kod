@@ -1,5 +1,0 @@
-/home/lagaca/Desktop/kod-ama-guzel-kod/build/CMakeFiles/engel_app.dir
-/home/lagaca/Desktop/kod-ama-guzel-kod/build/CMakeFiles/serit720_app.dir
-/home/lagaca/Desktop/kod-ama-guzel-kod/build/CMakeFiles/karar_app.dir
-/home/lagaca/Desktop/kod-ama-guzel-kod/build/CMakeFiles/edit_cache.dir
-/home/lagaca/Desktop/kod-ama-guzel-kod/build/CMakeFiles/rebuild_cache.dir
