@@ -398,11 +398,11 @@ class MavThread(QThread):
             from pymavlink import mavutil
             self.log.emit(f"MAVLink → {self._port}", T.BLUE)
             conn=mavutil.mavlink_connection(self._port, baud=57600)
-            s=dict(lat=0.,lon=0.,alt=0.,hdg=0.,spd=0.,pitch=0.,roll=0.,
+            s=dict(lat=0.,lon=0.,alt=0.,hdg=0.,spd=0.,pitch=0.,roll=0.,yaw=0.,ax=0.,ay=0.,az=0.,
                    sats=0,fix_type=0,hdop=99.,vdop=99.,herr=0.,verr=0.)
             while self._run:
                 msg=conn.recv_match(
-                    type=["GLOBAL_POSITION_INT","GPS_RAW_INT","GPS2_RAW","ATTITUDE"],
+                    type=["GLOBAL_POSITION_INT","GPS_RAW_INT","GPS2_RAW","ATTITUDE","RAW_IMU","HIGHRES_IMU"],
                     blocking=True, timeout=2)
                 if not msg: continue
                 t=msg.get_type()
@@ -415,7 +415,12 @@ class MavThread(QThread):
                     if msg.eph!=65535: s["hdop"]=s["herr"]=msg.eph/100.
                     if msg.epv!=65535: s["vdop"]=s["verr"]=msg.epv/100.
                 elif t=="ATTITUDE":
-                    s["pitch"]=math.degrees(msg.pitch); s["roll"]=math.degrees(msg.roll)
+                    s["pitch"]=math.degrees(msg.pitch); s["roll"]=math.degrees(msg.roll); s["yaw"]=math.degrees(msg.yaw)
+                elif t=="HIGHRES_IMU":
+                    s["ax"]=msg.xacc; s["ay"]=msg.yacc; s["az"]=msg.zacc
+                elif t=="RAW_IMU":
+                    if s.get("ax",0)==0.0:
+                        s["ax"]=msg.xacc/1000.0; s["ay"]=msg.yacc/1000.0; s["az"]=msg.zacc/1000.0
                 self.data.emit(dict(s))
         except Exception as e:
             self.log.emit(f"MAVLink hata: {e}", T.RED)
@@ -1281,7 +1286,7 @@ class App(QWidget):
             path = os.path.join(os.path.dirname(os.path.abspath(__file__)), fname)
             try:
                 self._bg_gps_file = open(path, "a", encoding="utf-8")
-                self._bg_gps_file.write("Tarih,Saat,Enlem,Boylam,Pusula(Heading)\n")
+                self._bg_gps_file.write("Tarih,Saat,Enlem,Boylam,Pusula(Heading),Pitch,Roll,Yaw,Ax,Ay,Az\n")
             except Exception as e:
                 self.sys_log.log(f"Arka plan GPS kaydi baslatilamadi: {e}", T.RED)
                 self._bg_gps_file = False
@@ -1294,7 +1299,13 @@ class App(QWidget):
                 lat = d.get('lat', 0.0)
                 lon = d.get('lon', 0.0)
                 hdg = d.get('hdg', 0.0)
-                self._bg_gps_file.write(f"{d_str},{t_str},{lat:.7f},{lon:.7f},{hdg:.1f}\n")
+                p = d.get('pitch', 0.0)
+                r = d.get('roll', 0.0)
+                y = d.get('yaw', 0.0)
+                ax = d.get('ax', 0.0)
+                ay = d.get('ay', 0.0)
+                az = d.get('az', 0.0)
+                self._bg_gps_file.write(f"{d_str},{t_str},{lat:.7f},{lon:.7f},{hdg:.1f},{p:.2f},{r:.2f},{y:.2f},{ax:.3f},{ay:.3f},{az:.3f}\n")
                 self._bg_gps_file.flush()
             except Exception:
                 pass
@@ -1326,6 +1337,11 @@ class App(QWidget):
         self.compass.set(hdg); self.c_hdg.set(f"{hdg:.1f}")
         self.c_pitch.set(f"{d.get('pitch',0):.1f}")
         self.c_roll.set(f"{d.get('roll',0):.1f}")
+
+        # --- IMU TABLE GÜNCELLEMESİ (MavLink) ---
+        imu_str = f"IMU: R:{d.get('roll',0):.2f} P:{d.get('pitch',0):.2f} Y:{d.get('yaw',0):.2f} AX:{d.get('ax',0):.2f} AY:{d.get('ay',0):.2f} AZ:{d.get('az',0):.2f}"
+        self.imu.parse(imu_str)
+        # ----------------------------------------
 
         self.ch_spd.push(d["spd"]); self.ch_alt.push(d["alt"])
         self.save_btn.setEnabled(True)
@@ -1398,7 +1414,7 @@ class App(QWidget):
         self._proc_t=ProcThread(script,gps,ip,port)
         self._proc_t.out.connect(self.sys_log.log)
         self._proc_t.fb.connect(self.fb_log.log)
-        self._proc_t.fb.connect(lambda m,_: self.imu.parse(m))
+        # self._proc_t.fb.connect(lambda m,_: self.imu.parse(m))  # IMU artık MAVLink üzerinden
         self._proc_t.done.connect(self._on_done)
         self._proc_t.start()
 
@@ -1523,12 +1539,26 @@ class App(QWidget):
         """Çalışan engel.py sürecini sonlandırır."""
         if self._engel_proc and self._engel_proc.poll() is None:
             self._engel_proc.terminate()
+            try:
+                self._engel_proc.wait(timeout=1)
+            except:
+                self._engel_proc.kill()
             self._engel_proc = None
+            
+        # Eğer arka planda takılı kalan engel.py varsa işletim sisteminden zorla temizle
+        os.system("pkill -9 -f engel.py")
+
         self.engel_dot.update("Durduruldu", T.MUTED)
         self.engel_btn.setText("▶ Engel Analizi")
         self.engel_btn.setChecked(False)
         self.sys_log.log("engel.py durduruldu.", T.AMBER)
-        # Kamera otomatik başlatılmasın (Kullanıcı isteği)
+        
+        # Engel analizi durduğunda, ekranda kalan son ZED engelini temizle
+        self.lidar_view.update_zed_obstacle(999.0)
+        
+        # Donanımsal olarak ZED kamerasının boşa çıkması için 1 saniye bekle ve başlat
+        self.sys_log.log("Kamera donanımının serbest kalması bekleniyor...", T.DIM)
+        QTimer.singleShot(1000, self._restart_zed)
 
     def _restart_zed(self):
         """ZedThread'i sıfırdan başlatır (engel durduğunda çağrılır)."""
