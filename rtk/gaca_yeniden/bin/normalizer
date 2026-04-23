@@ -1,0 +1,6 @@
+#!/home/lagaca/Desktop/kod-ama-guzel-kod/rtk/gaca_yeniden/bin/python3
+import sys
+from charset_normalizer.cli import cli_detect
+if __name__ == '__main__':
+    sys.argv[0] = sys.argv[0].removesuffix('.exe')
+    sys.exit(cli_detect())

@@ -14,10 +14,18 @@ import serial.tools.list_ports
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QFrame, QLabel, QPushButton,
-    QComboBox, QTextEdit, QSizePolicy, QDoubleSpinBox
+    QComboBox, QTextEdit, QSizePolicy, QDoubleSpinBox, QLineEdit
 )
+
+# GACA AI modülü — aynı klasördeki gaca_ai.py'yi kullanır
+try:
+    import gaca_ai
+    GACA_AI_OK = True
+except Exception as _e:
+    GACA_AI_OK = False
+    _gaca_ai_err = str(_e)
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QPointF
-from PyQt5.QtGui import QFont, QPainter, QPen, QColor, QPolygonF, QBrush, QPixmap
+from PyQt5.QtGui import QFont, QPainter, QPen, QColor, QPolygonF, QBrush, QPixmap, QPainterPath
 
 # ══════════════════════════════════════════════════════
 #  TEMA  — tüm renkler tek yerde
@@ -173,32 +181,84 @@ class ModeBtn(QPushButton):
 class Compass(QWidget):
     S = 96
     def __init__(self):
-        super().__init__(); self._h = 0.0
+        super().__init__()
+        self._pitch = 0.0
+        self._roll = 0.0
         self.setFixedSize(self.S, self.S)
         self.setStyleSheet(f"background:{T.BG2}; border-radius:{self.S//2}px;")
 
-    def set(self, h): self._h = h % 360; self.update()
+    def set(self, pitch, roll):
+        self._pitch = pitch
+        self._roll = roll
+        self.update()
 
     def paintEvent(self, _):
-        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
-        cx = cy = self.S // 2; r = cx - 6
-        p.setPen(QPen(QColor(T.LINE), 1)); p.setBrush(Qt.NoBrush)
-        p.drawEllipse(cx-r, cy-r, r*2, r*2)
-        p.setPen(QPen(QColor(T.DIM), 1))
-        p.drawEllipse(cx-r+8, cy-r+8, (r-8)*2, (r-8)*2)
-        for lbl, ang in [("K",0),("D",90),("G",180),("B",270)]:
-            rad = math.radians(ang-90)
-            tx = cx+(r+4)*math.cos(rad); ty = cy+(r+4)*math.sin(rad)+4
-            p.setPen(QColor(T.MUTED)); p.setFont(QFont("Segoe UI",7))
-            p.drawText(int(tx)-5,int(ty)-7,10,10,Qt.AlignCenter,lbl)
-        p.save(); p.translate(cx,cy); p.rotate(self._h)
-        p.setBrush(QBrush(QColor(T.RED))); p.setPen(Qt.NoPen)
-        p.drawPolygon(QPolygonF([QPointF(0,-r+5),QPointF(-4,9),QPointF(4,9)]))
-        p.setBrush(QBrush(QColor(T.DIM)))
-        p.drawPolygon(QPolygonF([QPointF(0,r-5),QPointF(-4,-9),QPointF(4,-9)]))
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        cx = cy = self.S // 2
+        r = cx - 2
+        
+        # Dairesel kırpma (clipping) oluştur
+        path = QPainterPath()
+        path.addEllipse(cx - r, cy - r, r * 2, r * 2)
+        p.setClipPath(path)
+        
+        # Gökyüzü ve Yer renkleri
+        sky_color = QColor(60, 130, 200)
+        gnd_color = QColor(100, 60, 30)
+        
+        p.save()
+        p.translate(cx, cy)
+        p.rotate(self._roll)
+        
+        px_per_deg = 1.8
+        pitch_y = self._pitch * px_per_deg
+        p.translate(0, pitch_y)
+        
+        rect_size = self.S * 2
+        # Gökyüzü (üst)
+        p.fillRect(-rect_size, -rect_size, rect_size*2, rect_size, sky_color)
+        # Yer (alt)
+        p.fillRect(-rect_size, 0, rect_size*2, rect_size, gnd_color)
+        
+        # Ufuk çizgisi
+        p.setPen(QPen(Qt.white, 2))
+        p.drawLine(-rect_size, 0, rect_size, 0)
+        
+        # Pitch (Yunuslama) çizgileri
+        p.setPen(QPen(Qt.white, 1))
+        p.setFont(QFont("Segoe UI", 7))
+        for pt in [10, 20, 30, 40]:
+            y_up = -pt * px_per_deg
+            p.drawLine(-12, int(y_up), 12, int(y_up))
+            p.drawText(-26, int(y_up)+3, str(pt))
+            p.drawText(14, int(y_up)+3, str(pt))
+            
+            y_down = pt * px_per_deg
+            p.drawLine(-12, int(y_down), 12, int(y_down))
+            p.drawText(-26, int(y_down)+3, str(pt))
+            p.drawText(14, int(y_down)+3, str(pt))
+            
         p.restore()
-        p.setPen(QColor(T.TEXT)); p.setFont(QFont("Courier New",8,QFont.Bold))
-        p.drawText(0,cy-7,self.S,16,Qt.AlignCenter,f"{self._h:.0f}°")
+        p.setClipping(False)
+        
+        # Dış çerçeve
+        p.setPen(QPen(QColor(T.LINE), 2))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(cx - r, cy - r, r * 2, r * 2)
+        
+        # Ortadaki uçak (turuncu referans)
+        p.setPen(QPen(QColor(255, 120, 0), 2))
+        p.setBrush(QBrush(QColor(255, 120, 0)))
+        
+        # Sol kanat
+        p.drawLine(cx - 30, cy, cx - 8, cy)
+        p.drawLine(cx - 8, cy, cx - 8, cy + 6)
+        # Sağ kanat
+        p.drawLine(cx + 8, cy, cx + 30, cy)
+        p.drawLine(cx + 8, cy, cx + 8, cy + 6)
+        # Merkez üçgen
+        p.drawPolygon(QPolygonF([QPointF(cx, cy - 4), QPointF(cx - 4, cy + 2), QPointF(cx + 4, cy + 2)]))
 
 
 # ══════════════════════════════════════════════════════
@@ -924,6 +984,107 @@ class ProcThread(QThread):
 
 
 # ══════════════════════════════════════════════════════
+#  AI / LLM THREAD'LERİ  —  gaca_ai.py'yi kullanır
+# ══════════════════════════════════════════════════════
+class AIAskThread(QThread):
+    """Ollama'ya tek bir soru sorar, UI'yi donmadan cevap döndürür."""
+    cevap = pyqtSignal(str)   # cevap metni
+    hata  = pyqtSignal(str)
+
+    def __init__(self, soru: str, kisa: bool = True):
+        super().__init__()
+        self._soru = soru
+        self._kisa = kisa
+
+    def run(self):
+        if not GACA_AI_OK:
+            self.hata.emit("gaca_ai modülü yüklenemedi")
+            return
+        try:
+            durum = gaca_ai.durum_topla()
+            import json as _json
+            ctx = _json.dumps(durum, ensure_ascii=False, default=str)
+            
+            # Veri kontrolü
+            if not durum or durum.get("gps_satir_sayisi", 0) == 0:
+                self.cevap.emit("⚠ Henüz GPS verisi yok. İlk önce 'KAYIT MODU' veya 'OTONOM SÜRÜŞ' başlatın.")
+                return
+            
+            cevap = gaca_ai.ask_llama(self._soru, ctx, kisa=self._kisa)
+            
+            # Ollama bağlantı hatası kontrolü
+            if "hata" in cevap.lower() or "connection" in cevap.lower():
+                self.hata.emit(f"Ollama bağlantı hatası. Terminal'den 'ollama serve' çalıştırın.\n{cevap}")
+                return
+            
+            # Kullanıcı etkileşimini dataset'e de ekle
+            etiket = "kullanici_sorgusu" if self._kisa else "serbest_sohbet"
+            gaca_ai.dataset_ekle(self._soru, ctx, cevap, etiket=etiket)
+            self.cevap.emit(cevap or "(boş cevap)")
+        except Exception as e:
+            import traceback as _tb
+            hata_detay = _tb.format_exc()
+            if "Connection refused" in hata_detay or "11434" in hata_detay:
+                self.hata.emit("Ollama servisi kapalı. Terminal'de 'ollama serve' çalıştırın.")
+            else:
+                self.hata.emit(f"Hata: {e}\n{hata_detay[:200]}")
+
+
+class BackgroundDatasetThread(QThread):
+    """Arka planda her N saniyede bir telemetri snapshot'ı alıp
+    fine-tune dataset'ine (JSONL) yazar. LLM'i otomatik etiketleyici
+    olarak kullanır."""
+    tick = pyqtSignal(int)   # toplam üretilen örnek sayısı
+    log  = pyqtSignal(str, str)
+
+    def __init__(self, periyot: float = 15.0):
+        super().__init__()
+        self._periyot = periyot
+        self._run = True
+        self._uretilen = 0
+
+    def run(self):
+        if not GACA_AI_OK:
+            self.log.emit("[AI] gaca_ai modülü yok — dataset kapalı", T.RED)
+            return
+        self.log.emit(f"[AI] Arka plan dataset aktif ({self._periyot:.0f}sn)", T.PURPLE)
+        import json as _json
+        _ollama_warn_shown = False  # tek seferlik uyarı bayrağı
+        while self._run:
+            # periyodu parçalı uyku — hızlı kapanış için
+            for _ in range(int(self._periyot * 2)):
+                if not self._run: return
+                self.msleep(500)
+            try:
+                durum = gaca_ai.durum_topla()
+                # Minimum veri eşiği
+                if durum.get("gps_satir_sayisi", 0) < 2 and "son_imu" not in durum:
+                    continue
+                ctx = _json.dumps(durum, ensure_ascii=False, default=str)
+                soru = "Bu telemetriye bakarak aracın şu anki durumunu tek cümlede özetle."
+                cevap = gaca_ai.ask_llama(soru, ctx, kisa=True)
+                
+                # Ollama hatası kontrolü
+                if "hata" in cevap.lower() or "connection" in cevap.lower():
+                    if not _ollama_warn_shown:
+                        self.log.emit("[AI bg] Ollama kapalı — dataset durdu", T.RED)
+                        _ollama_warn_shown = True
+                    continue
+                
+                if cevap:
+                    gaca_ai.dataset_ekle(soru, ctx, cevap, etiket="otomatik_telemetri")
+                    self._uretilen += 1
+                    self.tick.emit(self._uretilen)
+            except Exception as e:
+                if not _ollama_warn_shown:
+                    self.log.emit(f"[AI bg] {e}", T.RED)
+                    _ollama_warn_shown = True
+
+    def stop(self):
+        self._run = False
+
+
+# ══════════════════════════════════════════════════════
 #  ANA PENCERE
 # ══════════════════════════════════════════════════════
 class App(QWidget):
@@ -935,6 +1096,8 @@ class App(QWidget):
         self._lidar_t = None
         self._zed_t = None
         self._engel_proc = None   # engel.py subprocess
+        self._ai_thread = None           # tek seferlik AI soru thread'i
+        self._ai_bg = None               # arka plan dataset thread'i
 
         self.setWindowTitle("Araç Kontrol Paneli")
         self.setMinimumSize(1280, 780)
@@ -1089,18 +1252,6 @@ class App(QWidget):
         M.addLayout(g2)
         M.addWidget(hdiv())
 
-        # Sparkline + istatistik
-        M.addWidget(sec_label("YATAY HATA GEÇMİŞİ"))
-        self.spark = Spark(T.BLUE, 36)
-        M.addWidget(self.spark)
-        g3 = QGridLayout(); g3.setSpacing(4)
-        self.c_dnow=Card("Anlık (m)"); self.c_davg=Card("Ort (m)")
-        self.c_dmax=Card("Maks (m)"); self.c_dstd=Card("Std (m)")
-        g3.addWidget(self.c_dnow,0,0); g3.addWidget(self.c_davg,0,1)
-        g3.addWidget(self.c_dmax,1,0); g3.addWidget(self.c_dstd,1,1)
-        M.addLayout(g3)
-        M.addWidget(hdiv())
-
         # Pusula + attitude
         M.addWidget(sec_label("YÖN / ATTITUDE"))
         ca = QHBoxLayout(); ca.setSpacing(8)
@@ -1186,7 +1337,14 @@ class App(QWidget):
         R.addWidget(hdiv())
         
         # AI LLM Chat Log Screen
-        R.addWidget(sec_label("AI CO-PILOT AĞI (LLM)"))
+        ai_hdr = QHBoxLayout()
+        ai_hdr.addWidget(sec_label("AI CO-PILOT AĞI (LLM)"))
+        ai_hdr.addStretch()
+        self.ai_dataset_lbl = QLabel("dataset: 0")
+        self.ai_dataset_lbl.setStyleSheet(f"color:{T.MUTED}; font-size:9px; letter-spacing:1px;")
+        ai_hdr.addWidget(self.ai_dataset_lbl)
+        R.addLayout(ai_hdr)
+
         self.ai_log = LogBox(0) # esnek yükseklik
         self.ai_log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.ai_log.setStyleSheet(f"""
@@ -1196,8 +1354,35 @@ class App(QWidget):
             QScrollBar:vertical {{ width:4px; background:{T.BG0}; }}
             QScrollBar::handle:vertical {{ background:{T.DIM}; border-radius:2px; }}
         """)
-        self.ai_log.log("Sistem başlatıldı. LLM veri akışı bekleniyor...", T.MUTED)
+        if GACA_AI_OK:
+            self.ai_log.log("Sistem hazır. Soru yaz veya 'Kısa Durum' butonuna bas.", T.MUTED)
+        else:
+            self.ai_log.log(f"gaca_ai modülü yüklenemedi: {_gaca_ai_err}", T.RED)
         R.addWidget(self.ai_log, 2)
+
+        # AI input satırı — soru kutusu + Sor + Kısa Durum butonları
+        ai_row = QHBoxLayout(); ai_row.setSpacing(5)
+        self.ai_input = QLineEdit()
+        self.ai_input.setPlaceholderText("Okbi, sor...  (örn: 'araç nerede duraksadı?')")
+        self.ai_input.setFixedHeight(28)
+        self.ai_input.setStyleSheet(f"""
+            QLineEdit {{ background:{T.BG2}; color:{T.TEXT};
+                border:1px solid {T.LINE}; border-radius:4px;
+                padding:2px 8px; font-family:{T.SANS}; font-size:11px; }}
+            QLineEdit:focus {{ border-color:{T.PURPLE}70; }}
+        """)
+        self.ai_input.returnPressed.connect(self._ai_ask)
+        ai_row.addWidget(self.ai_input, 1)
+
+        self.ai_ask_btn = CtrlBtn("Sor", T.PURPLE, 28)
+        self.ai_ask_btn.clicked.connect(self._ai_ask)
+        ai_row.addWidget(self.ai_ask_btn)
+
+        self.ai_quick_btn = CtrlBtn("Kısa Durum", T.BLUE, 28)
+        self.ai_quick_btn.clicked.connect(self._ai_quick)
+        ai_row.addWidget(self.ai_quick_btn)
+
+        R.addLayout(ai_row)
 
         R.addWidget(hdiv())
 
@@ -1229,6 +1414,13 @@ class App(QWidget):
 
         # engel.py — uygulama açılışında otomatik olarak ayrı pencerede başlar
         QTimer.singleShot(1500, self._engel_auto_start)
+
+        # AI arka plan dataset üreteci — her 15sn'de otomatik örnek toplar
+        if GACA_AI_OK:
+            self._ai_bg = BackgroundDatasetThread(periyot=15.0)
+            self._ai_bg.tick.connect(lambda n: self.ai_dataset_lbl.setText(f"dataset: {n}"))
+            self._ai_bg.log.connect(self.ai_log.log)
+            self._ai_bg.start()
 
     # ──────────────────────────────────────────────────
     def _muted(self, t):
@@ -1328,15 +1520,12 @@ class App(QWidget):
         self.c_verr.set(f"{verr:.3f}")
         self.c_vdop.set(f"{d.get('vdop',0):.2f}")
 
-        self.spark.push(herr)
-        st=self.spark.stats()
-        self.c_dnow.set(f"{st['now']:.3f}"); self.c_davg.set(f"{st['avg']:.3f}")
-        self.c_dmax.set(f"{st['max']:.3f}"); self.c_dstd.set(f"{st['std']:.3f}")
-
         hdg=d.get("hdg",0)
-        self.compass.set(hdg); self.c_hdg.set(f"{hdg:.1f}")
-        self.c_pitch.set(f"{d.get('pitch',0):.1f}")
-        self.c_roll.set(f"{d.get('roll',0):.1f}")
+        pitch=d.get("pitch",0)
+        roll=d.get("roll",0)
+        self.compass.set(pitch, roll); self.c_hdg.set(f"{hdg:.1f}")
+        self.c_pitch.set(f"{pitch:.1f}")
+        self.c_roll.set(f"{roll:.1f}")
 
         # --- IMU TABLE GÜNCELLEMESİ (MavLink) ---
         imu_str = f"IMU: R:{d.get('roll',0):.2f} P:{d.get('pitch',0):.2f} Y:{d.get('yaw',0):.2f} AX:{d.get('ax',0):.2f} AY:{d.get('ay',0):.2f} AZ:{d.get('az',0):.2f}"
@@ -1438,7 +1627,6 @@ class App(QWidget):
         fix_lbl, _ = T.fix(d.get("fix_type",0))
         fname = now.strftime("gps_kayit_%Y%m%d_%H%M%S.txt")
         path  = os.path.join(os.path.dirname(os.path.abspath(__file__)), fname)
-        st = self.spark.stats()
         lines=[
             "="*52, "  GPS / RTK VERİ KAYDI",
             f"  Tarih  : {now.strftime('%d.%m.%Y')}",
@@ -1457,11 +1645,6 @@ class App(QWidget):
             "", "[RTK HATA]",
             f"  Yatay        : {d.get('herr',0):.3f} m",
             f"  Dikey        : {d.get('verr',0):.3f} m",
-            "", "[SAPMA (son 80 örnek)]",
-            f"  Anlık        : {st['now']:.3f} m",
-            f"  Ortalama     : {st['avg']:.3f} m",
-            f"  Maksimum     : {st['max']:.3f} m",
-            f"  Std Sapma    : {st['std']:.3f} m",
             "", "[ATTITUDE]",
             f"  Heading      : {d.get('hdg',0):.1f}°",
             f"  Pitch        : {d.get('pitch',0):.1f}°",
@@ -1607,6 +1790,56 @@ class App(QWidget):
             self.zed.setPixmap(scaled)
 
     # ── Kapatma ──────────────────────────────────────
+    # ── AI / LLM ──────────────────────────────────────
+    def _ai_busy(self, busy: bool):
+        self.ai_input.setEnabled(not busy)
+        self.ai_ask_btn.setEnabled(not busy)
+        self.ai_quick_btn.setEnabled(not busy)
+
+    def _ai_ask(self):
+        """Kullanıcının yazdığı soruyu LLM'e gönder (uzun cevap modu)."""
+        if not GACA_AI_OK:
+            self.ai_log.log("❌ gaca_ai modülü yok.", T.RED)
+            return
+        if self._ai_thread and self._ai_thread.isRunning():
+            self.ai_log.log("⏳ Önceki sorgu devam ediyor...", T.AMBER)
+            return
+        soru = self.ai_input.text().strip()
+        if not soru:
+            return
+        self.ai_input.clear()
+        self.ai_log.log(f"► {soru}", T.TEXT)
+        self.ai_log.log("⏱ LLM düşünüyor... (10-20sn sürebilir)", T.MUTED)
+        self._ai_busy(True)
+        self._ai_thread = AIAskThread(soru, kisa=False)
+        self._ai_thread.cevap.connect(self._ai_on_reply)
+        self._ai_thread.hata.connect(lambda e: self.ai_log.log(f"❌ {e}", T.RED))
+        self._ai_thread.finished.connect(lambda: self._ai_busy(False))
+        self._ai_thread.start()
+
+    def _ai_quick(self):
+        """Anlık kısa durum analizi (tek cümle)."""
+        if not GACA_AI_OK:
+            self.ai_log.log("❌ gaca_ai modülü yok.", T.RED)
+            return
+        if self._ai_thread and self._ai_thread.isRunning():
+            self.ai_log.log("⏳ Önceki sorgu devam ediyor...", T.AMBER)
+            return
+        self.ai_log.log("► Kısa Durum Analizi", T.TEAL)
+        self.ai_log.log("⏱ LLM düşünüyor...", T.MUTED)
+        self._ai_busy(True)
+        self._ai_thread = AIAskThread(
+            "Aracın şu anki durumunu tek cümlede, kısa ve teknik olarak özetle.",
+            kisa=True)
+        self._ai_thread.cevap.connect(self._ai_on_reply)
+        self._ai_thread.hata.connect(lambda e: self.ai_log.log(f"❌ {e}", T.RED))
+        self._ai_thread.finished.connect(lambda: self._ai_busy(False))
+        self._ai_thread.start()
+
+    def _ai_on_reply(self, cevap: str):
+        self.ai_log.log(f"◆ {cevap}", T.PURPLE)
+
+    # ──────────────────────────────────────────────────
     def closeEvent(self, e):
         self._stop()
         if self._tcp_t:    self._tcp_t.stop()
@@ -1615,6 +1848,9 @@ class App(QWidget):
         if self._zed_t:    self._zed_t.stop()
         if hasattr(self, '_udp_cam_t') and self._udp_cam_t: self._udp_cam_t.stop()
         if hasattr(self, '_udp_dist_t') and self._udp_dist_t: self._udp_dist_t.stop()
+        if self._ai_bg:    self._ai_bg.stop(); self._ai_bg.wait(2000)
+        if self._ai_thread and self._ai_thread.isRunning():
+            self._ai_thread.wait(2000)
         if self._engel_proc and self._engel_proc.poll() is None:
             self._engel_proc.terminate()
         e.accept()
