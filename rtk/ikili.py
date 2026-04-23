@@ -68,8 +68,13 @@ def csv_to_gpkg(csv_path, gpkg_path, layer_name="konumlar"):
 
 
 def main():
-    csv_filename = "canli_log.csv"
-    gpkg_filename = "canli_log.gpkg"
+    # Tüm çıktılar Kayitli-Veri/ klasörüne
+    _BASE = os.path.dirname(os.path.abspath(__file__))
+    _KAYIT = os.path.join(_BASE, "Kayitli-Veri")
+    os.makedirs(_KAYIT, exist_ok=True)
+    csv_filename = os.path.join(_KAYIT, "canli_log.csv")
+    gpkg_filename = os.path.join(_KAYIT, "canli_log.gpkg")
+    print(f"[INFO] Kayit klasoru: {_KAYIT}")
 
     # MAVLink bağlantısını kur
     mav_port = os.environ.get("GPS_PORT", "/dev/ttyACM0")

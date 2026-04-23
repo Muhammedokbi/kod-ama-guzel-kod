@@ -10,6 +10,15 @@ Araç Kontrol Paneli
 import sys, os, glob, subprocess, socket, math, datetime, struct, threading
 from collections import deque
 
+# ── TÜM KAYITLAR İÇİN ORTAK KLASÖR ─────────────────────
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_KAYIT_DIR  = os.path.join(_SCRIPT_DIR, "Kayitli-Veri")
+os.makedirs(_KAYIT_DIR, exist_ok=True)
+
+def kayit_yolu(dosya_adi: str) -> str:
+    """Verilen dosya adını Kayitli-Veri/ altına yönlendirir."""
+    return os.path.join(_KAYIT_DIR, dosya_adi)
+
 import serial.tools.list_ports
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout,
@@ -20,6 +29,8 @@ from PyQt5.QtWidgets import (
 # GACA AI modülü — aynı klasördeki gaca_ai.py'yi kullanır
 try:
     import gaca_ai
+    # CSV dosyalarının her zaman bu scriptin yanında aranmasını garantile
+    gaca_ai.set_base_dir(os.path.dirname(os.path.abspath(__file__)))
     GACA_AI_OK = True
 except Exception as _e:
     GACA_AI_OK = False
@@ -125,6 +136,7 @@ class LogBox(QTextEdit):
     def __init__(self, h=110):
         super().__init__(); self.setReadOnly(True)
         self.setFixedHeight(h)
+        self.setLineWrapMode(QTextEdit.WidgetWidth)  # uzun satırları sar
         self._n = 0
         self.setStyleSheet(f"""
             QTextEdit {{ background:{T.BG0}; color:{T.GREEN};
@@ -137,8 +149,14 @@ class LogBox(QTextEdit):
         self._n += 1
         if self._n > self.MAX: self.clear(); self._n = 1
         color = color or T.GREEN
-        safe = msg.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
-        self.append(f'<span style="color:{color};">{safe}</span>')
+        # HTML escape
+        safe = (str(msg).replace("&","&amp;")
+                         .replace("<","&lt;")
+                         .replace(">","&gt;"))
+        # Satır sonlarını HTML <br>'a çevir → çok satırlı LLM cevapları düzgün görünsün
+        safe = safe.replace("\n", "<br>")
+        # white-space: pre-wrap sayesinde boşluklar ve girintiler de korunur
+        self.append(f'<div style="color:{color}; white-space:pre-wrap;">{safe}</div>')
         self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
 
 
@@ -405,7 +423,7 @@ class ImuTable(QWidget):
     def _toggle(self, on):
         if on:
             ts=datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            path=os.path.join(os.path.dirname(os.path.abspath(__file__)),f"IMU_{ts}.csv")
+            path=kayit_yolu(f"IMU_{ts}.csv")
             try:
                 self._csv=open(path,"w",encoding="utf-8")
                 self._csv.write("timestamp,"+",".join(self.AXES)+"\n")
@@ -1004,30 +1022,23 @@ class AIAskThread(QThread):
             durum = gaca_ai.durum_topla()
             import json as _json
             ctx = _json.dumps(durum, ensure_ascii=False, default=str)
-            
-            # Veri kontrolü
-            if not durum or durum.get("gps_satir_sayisi", 0) == 0:
-                self.cevap.emit("⚠ Henüz GPS verisi yok. İlk önce 'KAYIT MODU' veya 'OTONOM SÜRÜŞ' başlatın.")
-                return
-            
+
+            bilgi = ""
+            if durum.get("gps_satir_sayisi", 0) == 0 and "son_imu" not in durum:
+                bilgi = "[Bilgi: Henüz GPS/IMU kaydı yok — mevcut durumdan özet üretildi.] "
+            if not durum.get("ollama_hazir", False):
+                bilgi += "[Ollama kapalı — kural-tabanlı fallback kullanıldı.] "
+
+            # ask_llama Ollama varsa LLM, yoksa fallback kullanır — asla boş dönmez
             cevap = gaca_ai.ask_llama(self._soru, ctx, kisa=self._kisa)
-            
-            # Ollama bağlantı hatası kontrolü
-            if "hata" in cevap.lower() or "connection" in cevap.lower():
-                self.hata.emit(f"Ollama bağlantı hatası. Terminal'den 'ollama serve' çalıştırın.\n{cevap}")
-                return
-            
-            # Kullanıcı etkileşimini dataset'e de ekle
+
+            # Dataset'e her durumda ekle
             etiket = "kullanici_sorgusu" if self._kisa else "serbest_sohbet"
             gaca_ai.dataset_ekle(self._soru, ctx, cevap, etiket=etiket)
-            self.cevap.emit(cevap or "(boş cevap)")
+            self.cevap.emit((bilgi + cevap) if cevap else "(boş cevap)")
         except Exception as e:
             import traceback as _tb
-            hata_detay = _tb.format_exc()
-            if "Connection refused" in hata_detay or "11434" in hata_detay:
-                self.hata.emit("Ollama servisi kapalı. Terminal'de 'ollama serve' çalıştırın.")
-            else:
-                self.hata.emit(f"Hata: {e}\n{hata_detay[:200]}")
+            self.hata.emit(f"Hata: {e}\n{_tb.format_exc()[:200]}")
 
 
 class BackgroundDatasetThread(QThread):
@@ -1047,9 +1058,18 @@ class BackgroundDatasetThread(QThread):
         if not GACA_AI_OK:
             self.log.emit("[AI] gaca_ai modülü yok — dataset kapalı", T.RED)
             return
-        self.log.emit(f"[AI] Arka plan dataset aktif ({self._periyot:.0f}sn)", T.PURPLE)
+        # Başlangıçta mevcut dataset satır sayısını yükle (kalıcı sayaç)
+        try:
+            self._uretilen = gaca_ai.dataset_satir_sayisi()
+            self.tick.emit(self._uretilen)
+        except Exception:
+            pass
+
+        ollama_ok = gaca_ai.ollama_hazir_mi()
+        mod = "Ollama" if ollama_ok else "fallback (Ollama kapalı)"
+        self.log.emit(f"[AI] Arka plan dataset aktif ({self._periyot:.0f}sn, mod: {mod})",
+                      T.PURPLE)
         import json as _json
-        _ollama_warn_shown = False  # tek seferlik uyarı bayrağı
         while self._run:
             # periyodu parçalı uyku — hızlı kapanış için
             for _ in range(int(self._periyot * 2)):
@@ -1057,28 +1077,19 @@ class BackgroundDatasetThread(QThread):
                 self.msleep(500)
             try:
                 durum = gaca_ai.durum_topla()
-                # Minimum veri eşiği
-                if durum.get("gps_satir_sayisi", 0) < 2 and "son_imu" not in durum:
-                    continue
                 ctx = _json.dumps(durum, ensure_ascii=False, default=str)
                 soru = "Bu telemetriye bakarak aracın şu anki durumunu tek cümlede özetle."
                 cevap = gaca_ai.ask_llama(soru, ctx, kisa=True)
-                
-                # Ollama hatası kontrolü
-                if "hata" in cevap.lower() or "connection" in cevap.lower():
-                    if not _ollama_warn_shown:
-                        self.log.emit("[AI bg] Ollama kapalı — dataset durdu", T.RED)
-                        _ollama_warn_shown = True
-                    continue
-                
-                if cevap:
-                    gaca_ai.dataset_ekle(soru, ctx, cevap, etiket="otomatik_telemetri")
+
+                gps_n = durum.get("gps_satir_sayisi", 0)
+                imu_var = "son_imu" in durum
+                etiket = "otomatik_telemetri" if (gps_n >= 1 or imu_var) else "bekleme_idle"
+
+                if cevap and gaca_ai.dataset_ekle(soru, ctx, cevap, etiket=etiket):
                     self._uretilen += 1
                     self.tick.emit(self._uretilen)
             except Exception as e:
-                if not _ollama_warn_shown:
-                    self.log.emit(f"[AI bg] {e}", T.RED)
-                    _ollama_warn_shown = True
+                self.log.emit(f"[AI bg] {e}", T.RED)
 
     def stop(self):
         self._run = False
@@ -1475,10 +1486,11 @@ class App(QWidget):
         if not hasattr(self, '_bg_gps_file') or self._bg_gps_file is None:
             now = datetime.datetime.now()
             fname = now.strftime("surekli_gps_kayit_%Y%m%d_%H%M%S.csv")
-            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), fname)
+            path = kayit_yolu(fname)
             try:
                 self._bg_gps_file = open(path, "a", encoding="utf-8")
                 self._bg_gps_file.write("Tarih,Saat,Enlem,Boylam,Pusula(Heading),Pitch,Roll,Yaw,Ax,Ay,Az\n")
+                self.sys_log.log(f"Arka plan GPS kaydi: {os.path.basename(path)}", T.TEAL)
             except Exception as e:
                 self.sys_log.log(f"Arka plan GPS kaydi baslatilamadi: {e}", T.RED)
                 self._bg_gps_file = False
@@ -1626,7 +1638,7 @@ class App(QWidget):
         now = datetime.datetime.now()
         fix_lbl, _ = T.fix(d.get("fix_type",0))
         fname = now.strftime("gps_kayit_%Y%m%d_%H%M%S.txt")
-        path  = os.path.join(os.path.dirname(os.path.abspath(__file__)), fname)
+        path  = kayit_yolu(fname)
         lines=[
             "="*52, "  GPS / RTK VERİ KAYDI",
             f"  Tarih  : {now.strftime('%d.%m.%Y')}",
@@ -1837,7 +1849,11 @@ class App(QWidget):
         self._ai_thread.start()
 
     def _ai_on_reply(self, cevap: str):
-        self.ai_log.log(f"◆ {cevap}", T.PURPLE)
+        # LLM'in tam cevabını ayırıcı çizgilerle, çok satırlı şekilde göster
+        ayirac = "─" * 40
+        self.ai_log.log(ayirac, T.DIM)
+        self.ai_log.log(f"GACA:\n{cevap}", T.PURPLE)
+        self.ai_log.log(ayirac, T.DIM)
 
     # ──────────────────────────────────────────────────
     def closeEvent(self, e):

@@ -45,8 +45,11 @@ def main():
     launcher_addr = ("127.0.0.1", 5006)
 
     # Video Kayıt (VideoWriter) Kurulumu
+    _BASE = os.path.dirname(os.path.abspath(__file__))
+    _KAYIT = os.path.join(_BASE, "Kayitli-Veri")
+    os.makedirs(_KAYIT, exist_ok=True)
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"ZED_KAYIT_{timestamp}.avi"
+    filename = os.path.join(_KAYIT, f"ZED_KAYIT_{timestamp}.avi")
     fourcc = cv2.VideoWriter_fourcc(*'XVID')
     out_video = cv2.VideoWriter(filename, fourcc, 30.0, (1280, 720))
 

@@ -72,9 +72,21 @@ def main():
     TCP_PORT = int(os.environ.get("TCP_PORT", "12345"))
     MAV_PORT = os.environ.get("GPS_PORT", "/dev/ttyACM0")
 
-    waypoints = read_waypoints("canli_log.csv")
+    # Waypoint dosyasını önce Kayitli-Veri/ altında, yoksa kök dizinde ara
+    _BASE = os.path.dirname(os.path.abspath(__file__))
+    _wp_candidates = [
+        os.path.join(_BASE, "Kayitli-Veri", "canli_log.csv"),
+        os.path.join(_BASE, "canli_log.csv"),
+        "canli_log.csv",
+    ]
+    wp_path = next((p for p in _wp_candidates if os.path.exists(p)), None)
+    if not wp_path:
+        print("[ERROR] canli_log.csv hicbir yerde bulunamadi.")
+        return
+    print(f"[INFO] Waypoint dosyasi: {wp_path}")
+    waypoints = read_waypoints(wp_path)
     if not waypoints:
-        print("[ERROR] Waypoints boş veya bulunamadı.")
+        print("[ERROR] Waypoints bos veya bulunamadi.")
         return
 
     lats = [wp[0] for wp in waypoints]
