@@ -1,9 +1,15 @@
 import os
 import sys
+import signal
 import time
 import socket
 import datetime
 import cv2
+
+def signal_handler(sig, frame):
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, signal_handler)
 
 def get_zed_camera():
     try:
@@ -12,6 +18,7 @@ def get_zed_camera():
         init_params = sl.InitParameters()
         init_params.camera_resolution = sl.RESOLUTION.HD720 # 1280x720 piksel (Kaliteli Kayıt)
         init_params.camera_fps = 30
+        init_params.set_from_serial_number(14913510)
         
         if zed.open(init_params) != sl.ERROR_CODE.SUCCESS:
             print("[HATA] ZED Kamera açılamadı.")

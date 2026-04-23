@@ -1,7 +1,13 @@
 import sys
+import signal
 import pyzed.sl as sl
 import cv2
 import numpy as np
+import socket
+
+# UDP Soketi (Görüntü ve Mesafe için)
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock_dist = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
 # --- Ayarlar ---
 serial_number = 14913510
@@ -11,6 +17,11 @@ ort_depth = 10
 
 # Komut satırından mesafe eşiği al (varsayılan 4.0m)
 ENGEL_MESAFE = float(sys.argv[1]) if len(sys.argv) > 1 else 4.0
+
+def signal_handler(sig, frame):
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, signal_handler)
 
 def main():
     # ZED Kamera Ayarları
@@ -48,12 +59,16 @@ def main():
                 roi_depth = cv_depth[roi_y : roi_y + roi_h, roi_x : roi_x + roi_w]
                 
                 colors = []
+                min_dist = 999.0
                 # Engel Tespiti Döngüsü
                 for i in range(400, roi_w - 400, 40):
                     distance = roi_depth[y_noktasi, i]
                     
                     if np.isnan(distance) or np.isinf(distance):
                         distance = 10.0
+                        
+                    if distance < min_dist:
+                        min_dist = distance
 
                     # Mesafe Kontrolü ve Renk Belirleme
                     if distance < ENGEL_MESAFE * 0.625:   # tehlike: eşiğin %62.5'i (4m→2.5m oranı korunur)
@@ -65,11 +80,21 @@ def main():
                     
                     colors.append(color)
 
-                    # Görselleştirme (ROI üzerine çizim)
-                    # Not: cv_image üzerinde ROI bölgesine çiziyoruz
-                    cv2.circle(cv_image[roi_y : roi_y + roi_h, :], (i, y_noktasi), 5, color, -1)
-                    cv2.putText(cv_image[roi_y : roi_y + roi_h, :], f"{distance:.2f}m", 
-                                (i, y_noktasi - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
+                    # Görselleştirme (ROI üzerine çizim) - Daha büyük ve belirgin
+                    cv2.circle(cv_image[roi_y : roi_y + roi_h, :], (i, y_noktasi), 12, color, -1)
+                    cv2.putText(cv_image[roi_y : roi_y + roi_h, :], f"{distance:.1f}m", 
+                                (i - 15, y_noktasi - 20), cv2.FONT_HERSHEY_DUPLEX, 0.7, (255, 255, 255), 2)
+
+                # Engel varsa ekrana büyük uyarı yazısı ekle
+                if min_dist < ENGEL_MESAFE:
+                    cv2.putText(cv_image, f"ENGEL TESPIT EDILDI: {min_dist:.1f}m", 
+                                (50, 100), cv2.FONT_HERSHEY_DUPLEX, 1.5, (0, 0, 255), 4)
+
+                # Minimum mesafeyi UDP ile launcher'a gönder (Lidar haritası için)
+                try:
+                    sock_dist.sendto(str(min_dist).encode('utf-8'), ("127.0.0.1", 12347))
+                except:
+                    pass
 
                 # Konsola durum yazdır
                 if (0, 0, 255) in colors:
@@ -79,8 +104,19 @@ def main():
                 else:
                     print("DURUM: Yol temiz.                             ", end='\r')
 
-                # Ekranda göster
-                cv2.imshow("ZED Engel Analizi (Local)", cv_image)
+                # Ekranda göstermek yerine UDP ile launcher'a gönder
+                if cv_image.shape[2] == 4:
+                    cv_image_bgr = cv2.cvtColor(cv_image, cv2.COLOR_BGRA2BGR)
+                else:
+                    cv_image_bgr = cv_image
+                
+                disp = cv2.resize(cv_image_bgr, (640, 360))
+                ret, buf = cv2.imencode('.jpg', disp, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                if ret:
+                    try:
+                        sock.sendto(buf.tobytes(), ("127.0.0.1", 12346))
+                    except Exception:
+                        pass
 
             if cv2.waitKey(1) & 0xFF == ord('q'):
                 break

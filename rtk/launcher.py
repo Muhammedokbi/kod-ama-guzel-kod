@@ -521,8 +521,13 @@ class LidarView(QWidget):
         # (x, y, z) metre cinsinden
         self._points: list[tuple[float, float, float]] = []
         self._obstacle = False
+        self._zed_obstacle_dist = 999.0
         self.setStyleSheet(f"background:#050a05; border:1px solid {T.LINE}; border-radius:4px;")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def update_zed_obstacle(self, distance: float):
+        self._zed_obstacle_dist = distance
+        self.update()
 
     @staticmethod
     def _z_to_color(z: float, z_min: float, z_max: float) -> QColor:
@@ -670,6 +675,17 @@ class LidarView(QWidget):
         p.drawLine(cx, cy - 20, cx - 5, cy - 13)
         p.drawLine(cx, cy - 20, cx + 5, cy - 13)
 
+        # ── ZED Engel (Kırmızı Nokta) ──
+        if getattr(self, '_zed_obstacle_dist', 999.0) < 10.0:
+            dist_px = int(self._zed_obstacle_dist * scale)
+            # İleri yön ekranda yukarıdır (cy - dist_px)
+            p.setBrush(QBrush(QColor(255, 0, 0)))
+            p.setPen(QPen(QColor(255, 255, 255), 2))
+            p.drawEllipse(QPointF(cx, cy - dist_px), 8, 8)
+            p.setFont(QFont("Courier New", 9, QFont.Bold))
+            p.setPen(QColor(255, 100, 100))
+            p.drawText(cx + 12, cy - dist_px + 4, f"ZED: {self._zed_obstacle_dist:.1f}m")
+
         # ── Renk skalası (legend) ──
         leg_x, leg_y, leg_w, leg_h = W - 18, 10, 10, H - 60
         for i in range(leg_h):
@@ -805,9 +821,13 @@ class ZedThread(QThread):
             return
 
         cam_info = zed.get_camera_information()
+        fw = getattr(cam_info, "camera_firmware_version", "N/A")
+        if fw == "N/A" and hasattr(cam_info, "camera_configuration"):
+            fw = getattr(cam_info.camera_configuration, "firmware_version", "N/A")
+            
         self.log.emit(
             f"ZED #{self.ZED_SERIAL_NO} bağlandı ✓  "
-            f"(HD720 30fps  FW:{cam_info.camera_firmware_version})", T.GREEN)
+            f"(HD720 30fps  FW:{fw})", T.GREEN)
 
         image_zed = sl.Mat()
 
@@ -886,7 +906,7 @@ class ProcThread(QThread):
         env.update({"GPS_PORT":self._gps or "/dev/ttyACM0","TCP_IP":self._ip,"TCP_PORT":str(self._port)})
         try:
             self._proc=subprocess.Popen([sys.executable,self._script],
-                stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=env,bufsize=1)
+                stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding='utf-8',errors='replace',env=env,bufsize=1)
             for line in self._proc.stdout:
                 line=line.rstrip()
                 if line.startswith("[FB]"): self.fb.emit(line[4:].strip(), T.AMBER)
@@ -1183,7 +1203,7 @@ class App(QWidget):
 
         # ZED kamera thread — açılışta #14913510 kameraya otomatik bağlanır
         self._zed_t = ZedThread()
-        self._zed_t.frame.connect(self._on_zed)
+        self._zed_t.frame.connect(self._on_zed_raw)
         self._zed_t.log.connect(self.sys_log.log)
         self._zed_t.start()
 
@@ -1192,6 +1212,15 @@ class App(QWidget):
         self._lidar_t.points.connect(self.lidar_view.update_points)
         self._lidar_t.log.connect(self.sys_log.log)
         self._lidar_t.start()
+
+        # engel.py UDP stream listener
+        self._udp_cam_t = UdpThread(12346)
+        self._udp_cam_t.frame.connect(self._on_zed_engel)
+        self._udp_cam_t.start()
+
+        self._udp_dist_t = UdpThread(12347)
+        self._udp_dist_t.frame.connect(self._on_zed_dist)
+        self._udp_dist_t.start()
 
         # engel.py — uygulama açılışında otomatik olarak ayrı pencerede başlar
         QTimer.singleShot(1500, self._engel_auto_start)
@@ -1244,6 +1273,33 @@ class App(QWidget):
 
     def _on_gps_data(self, d):
         self._last_gps = d
+        
+        # --- ARKA PLAN SÜREKLİ GPS KAYDI ---
+        if not hasattr(self, '_bg_gps_file') or self._bg_gps_file is None:
+            now = datetime.datetime.now()
+            fname = now.strftime("surekli_gps_kayit_%Y%m%d_%H%M%S.csv")
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), fname)
+            try:
+                self._bg_gps_file = open(path, "a", encoding="utf-8")
+                self._bg_gps_file.write("Tarih,Saat,Enlem,Boylam,Pusula(Heading)\n")
+            except Exception as e:
+                self.sys_log.log(f"Arka plan GPS kaydi baslatilamadi: {e}", T.RED)
+                self._bg_gps_file = False
+
+        if getattr(self, '_bg_gps_file', False):
+            try:
+                n = datetime.datetime.now()
+                d_str = n.strftime("%Y-%m-%d")
+                t_str = n.strftime("%H:%M:%S.%f")[:-3]
+                lat = d.get('lat', 0.0)
+                lon = d.get('lon', 0.0)
+                hdg = d.get('hdg', 0.0)
+                self._bg_gps_file.write(f"{d_str},{t_str},{lat:.7f},{lon:.7f},{hdg:.1f}\n")
+                self._bg_gps_file.flush()
+            except Exception:
+                pass
+        # -----------------------------------
+
         fix_lbl, fix_col = T.fix(d.get("fix_type",0))
         sats = d.get("sats",0)
         self.gps_status.update(
@@ -1311,6 +1367,34 @@ class App(QWidget):
         port=int(self.port_cb.currentText().strip() or 12345)
         self.sys_log.log(f"▶ {script}  GPS:{gps}", T.BLUE)
         self._set_btns(False); self.status_bar.setText(f"Çalışıyor: {script}")
+
+        wait_time = 0
+
+        if script == "zed_record.py":
+            if hasattr(self, 'engel_btn') and self.engel_btn.isChecked():
+                self.sys_log.log("Önce Engel Analizini durdurun!", T.RED)
+                self._set_btns(True); self.status_bar.setText("Hazır")
+                return
+            if self._zed_t and self._zed_t.isRunning():
+                self.sys_log.log("ZED kamera serbest bırakılıyor (kayıt için)…", T.AMBER)
+                self._zed_t.stop()
+                self._zed_t.wait(3000)
+                self._zed_t = None
+                wait_time = max(wait_time, 600)
+
+        if script in ["ikili.py", "main.py"] and self._mav_t and self._mav_t.isRunning():
+            self.sys_log.log("GPS portu serbest bırakılıyor…", T.AMBER)
+            self._mav_t.stop()
+            self._mav_t.wait(3000)
+            self._mav_t = None
+            wait_time = max(wait_time, 600)
+
+        if wait_time > 0:
+            QTimer.singleShot(wait_time, lambda: self._do_run(script, gps, ip, port))
+        else:
+            self._do_run(script, gps, ip, port)
+
+    def _do_run(self, script, gps, ip, port):
         self._proc_t=ProcThread(script,gps,ip,port)
         self._proc_t.out.connect(self.sys_log.log)
         self._proc_t.fb.connect(self.fb_log.log)
@@ -1324,6 +1408,11 @@ class App(QWidget):
     def _on_done(self):
         self._set_btns(True); self.status_bar.setText("Hazır")
         self.sys_log.log("Tamamlandı.", T.GREEN)
+        
+        if not self._mav_t or not self._mav_t.isRunning():
+            gps = self.gps_cb.currentText() or self._gps_port or "/dev/ttyACM0"
+            self.sys_log.log("GPS bağlantısı arayüz için yeniden kuruluyor…", T.AMBER)
+            self._start_mav(gps)
 
     # ── Veri kaydet ──────────────────────────────────
     def _save_txt(self):
@@ -1385,10 +1474,32 @@ class App(QWidget):
 
     def _engel_auto_start(self):
         """Uygulama açıldıktan 1.5sn sonra engel.py'yi otomatik başlatır."""
-        self._start_engel_proc()
+        # ZedThread kamerayı bırakmazsa engel.py bağlanamaz — önce durdur
+        if self._zed_t and self._zed_t.isRunning():
+            self.sys_log.log("ZED kamera serbest bırakılıyor (oto-engel)…", T.AMBER)
+            self._zed_t.stop()
+            self._zed_t.wait(3000)
+            self._zed_t = None
+        self._do_start_engel()
 
     def _start_engel_proc(self):
-        """engel.py'yi mevcut mesafe değeriyle subprocess olarak başlatır."""
+        """Butondan tetiklenir: ZedThread'i kapat, 800ms bekle, engel.py başlat."""
+        # ZedThread zaten durmuşsa direkt başlat
+        if self._zed_t is None or not self._zed_t.isRunning():
+            self._do_start_engel()
+            return
+        # ZedThread çalışıyorsa önce durdur, GUI'yi bloklamadan bekle
+        self.sys_log.log("ZED kamera serbest bırakılıyor…", T.AMBER)
+        self.engel_btn.setEnabled(False)
+        self._zed_t.stop()
+        self._zed_t.wait(3000)
+        self._zed_t = None
+        # 600ms bekle — kamera tamamen kapansın
+        QTimer.singleShot(600, self._do_start_engel)
+
+    def _do_start_engel(self):
+        """Gerçek engel.py başlatma — ZedThread kapalı olmalı."""
+        self.engel_btn.setEnabled(True)
         mesafe = self.engel_spin.value()
         engel_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engel.py")
         if not os.path.exists(engel_path):
@@ -1417,23 +1528,47 @@ class App(QWidget):
         self.engel_btn.setText("▶ Engel Analizi")
         self.engel_btn.setChecked(False)
         self.sys_log.log("engel.py durduruldu.", T.AMBER)
+        # Kamera otomatik başlatılmasın (Kullanıcı isteği)
+
+    def _restart_zed(self):
+        """ZedThread'i sıfırdan başlatır (engel durduğunda çağrılır)."""
+        if self._zed_t and self._zed_t.isRunning():
+            return  # zaten çalışıyor
+        self._zed_t = ZedThread()
+        self._zed_t.frame.connect(self._on_zed_raw)
+        self._zed_t.log.connect(self.sys_log.log)
+        self._zed_t.start()
+        self.sys_log.log("ZED/webcam görüntüsü yeniden başlatıldı.", T.BLUE)
 
     def _toggle_engel(self, checked):
-        """Buton toggle — bağlıysa kes, değilse başlat."""
         if checked:
             self._start_engel_proc()
         else:
             self._stop_engel_proc()
 
     def _on_engel_mesafe_changed(self, val):
-        """Mesafe spinbox değişince çalışan prosesi yeniden başlat."""
+        """Mesafe spinbox değişince sadece çalışan prosesi yeniden başlat."""
         if self._engel_proc and self._engel_proc.poll() is None:
             self._engel_proc.terminate()
             self._engel_proc = None
-            import time; time.sleep(0.1)
-            self._start_engel_proc()
+            QTimer.singleShot(300, self._do_start_engel)
 
-    def _on_zed(self, data):
+    def _on_zed_raw(self, data):
+        if hasattr(self, 'engel_btn') and self.engel_btn.isChecked():
+            return
+        self._render_zed(data)
+
+    def _on_zed_engel(self, data):
+        self._render_zed(data)
+
+    def _on_zed_dist(self, data):
+        try:
+            dist = float(data.decode('utf-8'))
+            self.lidar_view.update_zed_obstacle(dist)
+        except:
+            pass
+
+    def _render_zed(self, data):
         px = QPixmap()
         if px.loadFromData(data):
             # widget sabit yükseklikte — pixmap ona sığdırılır, widget büyümez
@@ -1448,6 +1583,8 @@ class App(QWidget):
         if self._mav_t:    self._mav_t.stop()
         if self._lidar_t:  self._lidar_t.stop()
         if self._zed_t:    self._zed_t.stop()
+        if hasattr(self, '_udp_cam_t') and self._udp_cam_t: self._udp_cam_t.stop()
+        if hasattr(self, '_udp_dist_t') and self._udp_dist_t: self._udp_dist_t.stop()
         if self._engel_proc and self._engel_proc.poll() is None:
             self._engel_proc.terminate()
         e.accept()
