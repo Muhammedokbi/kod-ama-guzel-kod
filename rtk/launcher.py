@@ -2,7 +2,7 @@
 Araç Kontrol Paneli
 ────────────────────
 • Tek ekranda tam görünüm — kaydırma yok
-• Sol sütun  : kontrol + log + lidar
+• Sol sütun  : kontrol + log + çevre görüş
 • Orta sütun : GPS / RTK metrikleri + pusula
 • Sağ sütun  : canlı grafikler + IMU + ZED
 """
@@ -135,7 +135,8 @@ class LogBox(QTextEdit):
     MAX = 200
     def __init__(self, h=110):
         super().__init__(); self.setReadOnly(True)
-        self.setFixedHeight(h)
+        if h > 0:
+            self.setFixedHeight(h)
         self.setLineWrapMode(QTextEdit.WidgetWidth)  # uzun satırları sar
         self._n = 0
         self.setStyleSheet(f"""
@@ -393,30 +394,30 @@ class ImuTable(QWidget):
         self._build()
 
     def _build(self):
-        lay = QVBoxLayout(self); lay.setContentsMargins(0,0,0,0); lay.setSpacing(4)
+        lay = QVBoxLayout(self); lay.setContentsMargins(0,0,0,0); lay.setSpacing(8)
 
         hdr = QHBoxLayout()
         t = QLabel("IMU / SENSÖR")
-        t.setStyleSheet(f"color:{T.MUTED}; font-size:9px; letter-spacing:1px;")
+        t.setStyleSheet(f"color:{T.TEXT}; font-size:12px; font-weight:bold; letter-spacing:1px;")
         hdr.addWidget(t); hdr.addStretch()
-        self.rec_btn = CtrlBtn("● REC", T.RED, 22)
+        self.rec_btn = CtrlBtn("● REC", T.RED, 26)
         self.rec_btn.setCheckable(True)
         self.rec_btn.toggled.connect(self._toggle)
         hdr.addWidget(self.rec_btn)
         lay.addLayout(hdr)
 
-        g = QGridLayout(); g.setSpacing(2); g.setContentsMargins(0,0,0,0)
+        g = QGridLayout(); g.setSpacing(6); g.setContentsMargins(0,0,0,0)
         for ci,h in enumerate(["","anlık","min","max","std"]):
-            l=QLabel(h); l.setStyleSheet(f"color:{T.DIM}; font-size:8px;")
+            l=QLabel(h.upper()); l.setStyleSheet(f"color:{T.DIM}; font-size:11px; font-weight:bold;")
             g.addWidget(l,0,ci)
 
         self._cells = {}
         for ri,key in enumerate(self.AXES,1):
-            kl=QLabel(key); kl.setStyleSheet(f"color:{T.MUTED}; font-size:9px;")
+            kl=QLabel(key); kl.setStyleSheet(f"color:{T.MUTED}; font-size:13px; font-weight:bold;")
             g.addWidget(kl,ri,0)
             self._cells[key]=[]
             for ci in range(4):
-                l=QLabel("—"); l.setStyleSheet(f"color:{T.TEXT}; font-size:9px; font-family:{T.MONO};")
+                l=QLabel("—"); l.setStyleSheet(f"color:{T.TEXT}; font-size:14px; font-family:{T.MONO};")
                 g.addWidget(l,ri,ci+1); self._cells[key].append(l)
         lay.addLayout(g)
 
@@ -451,7 +452,7 @@ class ImuTable(QWidget):
                 cells[1].setText(f"{min(q):.1f}")
                 cells[2].setText(f"{max(q):.1f}")
                 cells[3].setText(f"{std:.2f}")
-                cells[3].setStyleSheet(f"color:{c}; font-size:9px; font-family:{T.MONO};")
+                cells[3].setStyleSheet(f"color:{c}; font-size:14px; font-family:{T.MONO};")
                 row.append(str(val))
             if self._csv and self.rec_btn.isChecked():
                 ts=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
@@ -566,6 +567,384 @@ class UdpThread(QThread):
         except: pass
         finally: sock.close()
     def stop(self): self._run=False
+
+
+# ══════════════════════════════════════════════════════
+#  BEV (Bird's-Eye View) GÖRÜNÜMÜ — Sol+Sağ ZED panorama
+# ══════════════════════════════════════════════════════
+class BevView(QWidget):
+    """
+    bev.py tarafından UDP 12348'e gönderilen panorama JPEG'ini gösterir.
+    Sol/sağ kör nokta mesafelerine göre üzerine renkli durum şeritleri çizer.
+    """
+    def __init__(self):
+        super().__init__()
+        self._pixmap = None
+        self._sol_dist = 999.0
+        self._sag_dist = 999.0
+        self.ENGEL_MESAFE = 3.0   # bev.py ile aynı varsayılan
+        self.setStyleSheet(
+            f"background:{T.BG1}; border:1px solid {T.LINE}; border-radius:4px;")
+        self.setMinimumHeight(180)
+
+    def update_frame(self, data: bytes):
+        px = QPixmap()
+        if px.loadFromData(data):
+            self._pixmap = px
+            self.update()
+
+    def update_distances(self, sol: float, sag: float):
+        self._sol_dist = sol
+        self._sag_dist = sag
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        W, H = self.width(), self.height()
+
+        # Arka plan
+        p.fillRect(0, 0, W, H, QColor(15, 15, 15))
+
+        # Pixmap çiz (kenarlardan kırparak widget'ı tamamen doldur)
+        if self._pixmap is not None:
+            scaled = self._pixmap.scaled(W, H,
+                                         Qt.KeepAspectRatio,
+                                         Qt.SmoothTransformation)
+            # Ortala (kırpılan kısımlar simetrik olsun)
+            x = (W - scaled.width()) // 2
+            y = (H - scaled.height()) // 2
+            # Sadece widget alanını çiz (taşma engelle)
+            p.setClipRect(0, 0, W, H)
+            p.drawPixmap(x, y, scaled)
+            p.setClipping(False)
+        else:
+            p.setPen(QColor(80, 80, 80))
+            p.setFont(QFont(T.SANS, 10))
+            p.drawText(0, 0, W, H, Qt.AlignCenter, "BEV bekleniyor…\n(bev.py başlatılıyor)")
+
+        # Sol/sağ uyarı şeritleri — sadece GERÇEK mesafe geldiğinde göster.
+        # 100m+ = placeholder ("veri yok" / görsel-only mod) → şerit ve yazı gizle.
+        veri_var = self._sol_dist < 100 or self._sag_dist < 100
+
+        if veri_var:
+            def _color(d):
+                if d >= 100:                       return QColor(70, 70, 70)
+                if d < self.ENGEL_MESAFE * 0.625:  return QColor(220, 30, 30)
+                if d < self.ENGEL_MESAFE:          return QColor(230, 168, 23)
+                return QColor(46, 204, 113)
+
+            bar_w = 6
+            p.fillRect(0, 0, bar_w, H, _color(self._sol_dist))
+            p.fillRect(W - bar_w, 0, bar_w, H, _color(self._sag_dist))
+
+            # Mesafe yazıları (alt köşelerde)
+            p.setFont(QFont("Courier New", 9, QFont.Bold))
+            p.setPen(QColor(255, 255, 255))
+            sol_txt = f"SOL: {self._sol_dist:.1f}m" if self._sol_dist < 100 else "SOL: --"
+            sag_txt = f"SAĞ: {self._sag_dist:.1f}m" if self._sag_dist < 100 else "SAĞ: --"
+            p.drawText(bar_w + 6, H - 8, sol_txt)
+            fm = p.fontMetrics()
+            p.drawText(W - bar_w - 6 - fm.horizontalAdvance(sag_txt), H - 8, sag_txt)
+
+            # Toplam kör nokta uyarısı
+            sol_alert = self._sol_dist < self.ENGEL_MESAFE and self._sol_dist < 100
+            sag_alert = self._sag_dist < self.ENGEL_MESAFE and self._sag_dist < 100
+            if sol_alert or sag_alert:
+                p.setPen(QPen(QColor(255, 40, 40), 3))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(2, 2, W - 4, H - 4)
+
+
+# ══════════════════════════════════════════════════════
+#  TOAST — geçici bildirim baloncuğu (kopyalama onayı)
+# ══════════════════════════════════════════════════════
+class Toast(QLabel):
+    """Üst pencerenin altında kısa süreli yarı saydam mesaj."""
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setStyleSheet(
+            "background: rgba(46,204,113,235); color: white;"
+            "padding: 10px 18px; border-radius: 8px;"
+            "font-family: 'JetBrains Mono'; font-size: 12px; font-weight: bold;")
+        self.setAlignment(Qt.AlignCenter)
+        self.hide()
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide)
+
+    def show_msg(self, text, duration_ms=1500):
+        self.setText(text)
+        self.adjustSize()
+        if self.parent():
+            pw, ph = self.parent().width(), self.parent().height()
+            sw = self.sizeHint().width()
+            sh = self.sizeHint().height()
+            self.move((pw - sw) // 2, ph - sh - 80)
+        self.show()
+        self.raise_()
+        self._timer.start(duration_ms)
+
+
+# ══════════════════════════════════════════════════════
+#  HARİTA GÖRÜNÜMÜ — QGIS .gpkg yol noktaları
+# ══════════════════════════════════════════════════════
+class MapView(QWidget):
+    """
+    konum.gpkg → mor/krem noktalar.
+    Görsel rotasyon (varsayılan 130°) uygulanır — koordinat değerleri değişmez,
+    sadece çizim açısı döner. Tıklama da ters rotasyon ile doğru lat/lon verir.
+
+    Üzerinde:
+      • Krem/bej noktalar : harita verisi
+      • Kırmızı nokta + heading oku : araç anlık konumu (GPS)
+      • Hover'da fare imlecinin lat/lon'u sağ alt
+      • Tıklayınca lat/lon panoya kopyalanır + toast
+    """
+    coord_copied = pyqtSignal(str)   # toast için
+
+    # Görsel rotasyon (derece). Kuzey'den saat yönüne pozitif.
+    ROTATION_DEG = 0.0
+
+    def __init__(self):
+        super().__init__()
+        self._points = []        # [(lat, lon), ...]
+        self._lat_min = self._lat_max = None
+        self._lon_min = self._lon_max = None
+        self._cx = 0.0           # ll-merkezi (rotasyon ekseni)
+        self._cy = 0.0
+        self._scale = 1.0
+        self._car_lat = None
+        self._car_lon = None
+        self._car_heading = 0.0
+        self._mouse_x = -1
+        self._mouse_y = -1
+        self._hover_lat = None
+        self._hover_lon = None
+
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CrossCursor)
+        self.setStyleSheet(
+            f"background:{T.BG1}; border:1px solid {T.LINE}; border-radius:4px;")
+        self.setMinimumHeight(220)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    # ── Veri yükleme ───────────────────────────────────
+    def load(self, gpkg_path=None, route_csv_path=None):
+        """Yalnızca GPKG yüklenir (rota artık kullanılmıyor)."""
+        if gpkg_path and os.path.exists(gpkg_path):
+            try:
+                self._load_gpkg(gpkg_path)
+                print(f"[MapView] {os.path.basename(gpkg_path)} → {len(self._points)} nokta")
+            except Exception as ex:
+                print(f"[MapView] GPKG hata: {ex}")
+
+        if self._points:
+            lats = [p[0] for p in self._points]
+            lons = [p[1] for p in self._points]
+            self._lat_min, self._lat_max = min(lats), max(lats)
+            self._lon_min, self._lon_max = min(lons), max(lons)
+            # %5 padding
+            dlat = (self._lat_max - self._lat_min) * 0.05 or 0.0001
+            dlon = (self._lon_max - self._lon_min) * 0.05 or 0.0001
+            self._lat_min -= dlat; self._lat_max += dlat
+            self._lon_min -= dlon; self._lon_max += dlon
+        self.update()
+        return len(self._points) > 0
+
+    def _load_gpkg(self, path):
+        """GPKG'den noktaları oku. konumlar tablosunda latitude/longitude
+        kolonları zaten var (geom blob parse etmeye gerek yok).
+        Read-only + nolock ile açılır → QGIS'in açık tuttuğu dosya
+        güncel olarak okunur, cache'den eski veri gelmez."""
+        import sqlite3
+        self._points = []
+        # URI ile read-only + nolock açılış (QGIS açıkken bile çalışır)
+        try:
+            con = sqlite3.connect(
+                f"file:{path}?mode=ro&nolock=1&immutable=0",
+                uri=True)
+        except Exception:
+            con = sqlite3.connect(path)
+        cur = con.cursor()
+        try:
+            cur.execute("SELECT table_name FROM gpkg_contents WHERE data_type='features'")
+            tables = [r[0] for r in cur.fetchall()]
+        except Exception:
+            tables = []
+
+        for table in tables:
+            cur.execute(f'PRAGMA table_info("{table}")')
+            col_names = [c[1].lower() for c in cur.fetchall()]
+            if "latitude" in col_names and "longitude" in col_names:
+                cur.execute(f'SELECT latitude, longitude FROM "{table}"')
+                for la, lo in cur.fetchall():
+                    if la is not None and lo is not None:
+                        try:
+                            self._points.append((float(la), float(lo)))
+                        except (TypeError, ValueError):
+                            pass
+        con.close()
+
+    # ── Araç konumu ────────────────────────────────────
+    def update_vehicle(self, lat, lon, heading=0.0):
+        self._car_lat = lat
+        self._car_lon = lon
+        self._car_heading = heading
+        self.update()
+
+    # ── Koordinat <-> piksel dönüşümü (rotasyonlu) ─────
+    def _compute_transform(self, w, h):
+        """Widget boyutuna göre uniform ölçek + rotasyon parametrelerini hesapla.
+        Döndürür: (cx_ll, cy_ll, scale, w, h)
+        cx_ll, cy_ll : harita merkezi (lon, lat)  (rotasyon ekseni)
+        scale        : 1° -> piksel ölçüsü (uniform — 130° döndürünce kayma olmasın)
+        """
+        if self._lat_min is None:
+            return None
+        dlat = self._lat_max - self._lat_min
+        dlon = self._lon_max - self._lon_min
+        if dlat <= 0 or dlon <= 0:
+            return None
+        cx_ll = (self._lon_min + self._lon_max) / 2.0
+        cy_ll = (self._lat_min + self._lat_max) / 2.0
+        # Rotasyon sırasında bbox'ın diagonal'i widget'a sığsın diye
+        # diagonal_factor uygulanır (1.0..√2 arası).
+        # Basit yaklaşım: rotasyona dahil olabilecek max-extent kullan
+        rad = math.radians(self.ROTATION_DEG)
+        # Döndürülmüş bbox'ın kapsayan dikdörtgeninin yarı genişlikleri
+        hw = (dlon / 2.0) * abs(math.cos(rad)) + (dlat / 2.0) * abs(math.sin(rad))
+        hh = (dlon / 2.0) * abs(math.sin(rad)) + (dlat / 2.0) * abs(math.cos(rad))
+        # Widget'a sığacak ölçek (px / derece) — uniform
+        margin = 0.96  # Daha yakından çizilmesi için %96
+        scale = min(w / (2 * hw), h / (2 * hh)) * margin
+        return cx_ll, cy_ll, scale, w, h
+
+    def _ll_to_xy(self, lat, lon, w, h, tr=None):
+        if tr is None:
+            tr = self._compute_transform(w, h)
+        if tr is None:
+            return None, None
+        cx_ll, cy_ll, scale, _, _ = tr
+        # Merkezden offset (derece cinsinden)
+        ox = (lon - cx_ll)
+        oy = (cy_ll - lat)   # ekran y aşağı pozitif
+        # Rotasyon (saat yönü pozitif)
+        rad = math.radians(self.ROTATION_DEG)
+        cos_r, sin_r = math.cos(rad), math.sin(rad)
+        rx = ox * cos_r - oy * sin_r
+        ry = ox * sin_r + oy * cos_r
+        # Pikselle ölçekle ve widget merkezine ofsetle
+        px = w / 2.0 + rx * scale
+        py = h / 2.0 + ry * scale
+        return int(px), int(py)
+
+    def _xy_to_ll(self, x, y, w, h):
+        tr = self._compute_transform(w, h)
+        if tr is None:
+            return None, None
+        cx_ll, cy_ll, scale, _, _ = tr
+        # Widget merkezinden pikselce uzaklık
+        dx = (x - w / 2.0) / scale
+        dy = (y - h / 2.0) / scale
+        # Ters rotasyon
+        rad = math.radians(-self.ROTATION_DEG)
+        cos_r, sin_r = math.cos(rad), math.sin(rad)
+        ox = dx * cos_r - dy * sin_r
+        oy = dx * sin_r + dy * cos_r
+        lon = cx_ll + ox
+        lat = cy_ll - oy
+        return lat, lon
+
+    # ── Fare ───────────────────────────────────────────
+    def mouseMoveEvent(self, e):
+        self._mouse_x = e.x(); self._mouse_y = e.y()
+        lat, lon = self._xy_to_ll(e.x(), e.y(), self.width(), self.height())
+        self._hover_lat, self._hover_lon = lat, lon
+        self.update()
+
+    def leaveEvent(self, _):
+        self._mouse_x = -1; self._mouse_y = -1
+        self._hover_lat = self._hover_lon = None
+        self.update()
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.LeftButton: return
+        lat, lon = self._xy_to_ll(e.x(), e.y(), self.width(), self.height())
+        if lat is None: return
+        txt = f"{lat:.7f}, {lon:.7f}"
+        try:
+            QApplication.clipboard().setText(txt)
+            self.coord_copied.emit(f"📋 Kopyalandı: {txt}")
+        except Exception:
+            self.coord_copied.emit("Kopyalama başarısız")
+
+    # ── Çizim ──────────────────────────────────────────
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        W, H = self.width(), self.height()
+        p.fillRect(0, 0, W, H, QColor(15, 15, 15))
+
+        if not self._points:
+            p.setPen(QColor(120, 120, 120))
+            p.setFont(QFont(T.SANS, 10))
+            p.drawText(0, 0, W, H, Qt.AlignCenter,
+                       "Harita yüklenmedi.\n(konum.gpkg bulunamadı)")
+            return
+
+        # Transform'u bir kez hesapla (her nokta için tekrar hesaplama)
+        tr = self._compute_transform(W, H)
+
+        # Krem/bej renkli noktalar — boyut widget'a göre otomatik ölçeklenir
+        # Noktalar ince çizilsin ki üst üste binip karmakarışık görünmesin
+        r = max(2, min(W, H) // 160)        # 2..N px arası (daha küçük)
+        p.setPen(QPen(QColor(136, 127, 108), 1))
+        p.setBrush(QColor(190, 178, 151, 235))
+        for la, lo in self._points:
+            x, y = self._ll_to_xy(la, lo, W, H, tr)
+            if x is not None:
+                p.drawEllipse(x - r, y - r, r * 2, r * 2)
+
+        # Araç (kırmızı nokta + yön oku)
+        if self._car_lat is not None:
+            cx, cy = self._ll_to_xy(self._car_lat, self._car_lon, W, H, tr)
+            if cx is not None:
+                # Yön oku — heading kuzey=0, saat yönü pozitif. Görsel
+                # rotasyona uyum için ROTATION_DEG'i de ekle.
+                rad = math.radians(self._car_heading + self.ROTATION_DEG)
+                ax = int(cx + 16 * math.sin(rad))
+                ay = int(cy - 16 * math.cos(rad))
+                p.setPen(QPen(QColor(255, 80, 80), 2))
+                p.drawLine(cx, cy, ax, ay)
+                p.setPen(QPen(QColor(255, 255, 255), 1.5))
+                p.setBrush(QColor(255, 50, 50))
+                p.drawEllipse(cx - 6, cy - 6, 12, 12)
+
+        # Üst sol başlık
+        p.setPen(QColor(180, 180, 180))
+        p.setFont(QFont("Courier New", 8))
+        info = f"{len(self._points)} pt  •  rot {self.ROTATION_DEG:.0f}°"
+        if self._car_lat is not None: info += "  •  ARAÇ: aktif"
+        p.drawText(8, 14, info)
+
+        # Hover bilgisi (sağ alt) + crosshair
+        if self._hover_lat is not None:
+            txt = f"{self._hover_lat:.6f}, {self._hover_lon:.6f}"
+            p.setFont(QFont("Courier New", 9, QFont.Bold))
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(txt)
+            p.fillRect(W - tw - 14, H - 22, tw + 10, 16, QColor(0, 0, 0, 180))
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(W - tw - 9, H - 10, txt)
+            p.setPen(QPen(QColor(255, 255, 255, 90), 1, Qt.DashLine))
+            p.drawLine(0, self._mouse_y, W, self._mouse_y)
+            p.drawLine(self._mouse_x, 0, self._mouse_x, H)
+
+        # "Tıkla=kopyala" ipucu (sol alt)
+        p.setPen(QColor(120, 120, 120))
+        p.setFont(QFont(T.SANS, 8))
+        p.drawText(8, H - 8, "tıkla → panoya kopyala")
 
 
 # ══════════════════════════════════════════════════════
@@ -1104,9 +1483,9 @@ class App(QWidget):
         self._gps_port = ""; self._tcp_on = False
         self._tcp_t = self._proc_t = self._gdet = None
         self._mav_t = None
-        self._lidar_t = None
         self._zed_t = None
         self._engel_proc = None   # engel.py subprocess
+        self._bev_proc = None     # bev.py subprocess
         self._ai_thread = None           # tek seferlik AI soru thread'i
         self._ai_bg = None               # arka plan dataset thread'i
 
@@ -1196,18 +1575,15 @@ class App(QWidget):
         L.addLayout(row2)
         L.addWidget(hdiv())
 
-        # Lidar ekranı
-        L.addWidget(sec_label("LİDAR RADAR"))
-        self.lidar_view = LidarView()
-        self.lidar_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.lidar_view.obstacle_changed.connect(self._on_lidar_obstacle)
-        L.addWidget(self.lidar_view, 1)
+        # 360 Çevre Görüş — Sol + Sağ webcam yan yana panorama
+        bev_hdr = QHBoxLayout()
+        bev_hdr.addWidget(sec_label("360° ÇEVRE GÖRÜŞÜ (SOL / SAĞ KAMERA)"))
+        bev_hdr.addStretch()
+        L.addLayout(bev_hdr)
 
-        # Engel durum etiketi
-        self.lidar_status = QLabel("● Lidar başlatılıyor…")
-        self.lidar_status.setAlignment(Qt.AlignCenter)
-        self.lidar_status.setStyleSheet(f"color:{T.MUTED}; font-size:10px;")
-        L.addWidget(self.lidar_status)
+        self.bev_view = BevView()
+        self.bev_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        L.addWidget(self.bev_view, 1)
         L.addWidget(hdiv())
 
         # Log
@@ -1328,8 +1704,60 @@ class App(QWidget):
         engel_row.addWidget(self.engel_dot)
 
         M.addLayout(engel_row)
-        
-        M.addStretch()
+
+        # ══ HARİTA — ZED ve engel kontrolü altındaki boş alana yerleşir ══
+        M.addWidget(hdiv())
+        map_hdr = QHBoxLayout()
+        map_hdr.addWidget(sec_label("HARİTA  (konum.gpkg + rota.csv)"))
+        map_hdr.addStretch()
+        self.map_hint = QLabel("tıkla → kopyala")
+        self.map_hint.setStyleSheet(f"color:{T.MUTED}; font-size:9px;")
+        map_hdr.addWidget(self.map_hint)
+        M.addLayout(map_hdr)
+
+        self.map_view = MapView()
+        # Harita dosyalarını birden fazla yolda ara — projedeki düzene göre
+        _BASE = os.path.dirname(os.path.abspath(__file__))
+        _candidates = [
+            os.path.join(_BASE, "QGIS"),        # İLK OLARAK KULLANICININ İSTEDİĞİ KLASÖR
+            _BASE,                              # launcher.py ile aynı klasör
+            os.path.join(_BASE, "qgis"),
+            os.path.join(_BASE, "harita"),
+            os.path.join(_BASE, "Kayitli-Veri"),
+            os.path.dirname(_BASE),             # bir üst klasör
+            os.path.join(os.path.dirname(_BASE), "QGIS"),
+            "/home/lagaca/Desktop/kod-ama-guzel-kod/rtk/QGIS" # Tam yol garantisi
+        ]
+
+        def _bul(isim):
+            for d in _candidates:
+                p = os.path.join(d, isim)
+                if os.path.exists(p):
+                    return p
+            return None
+
+        gpkg_p   = _bul("konum.gpkg")
+        rotacsv_p = None  # rota artık kullanılmıyor
+        loaded = self.map_view.load(gpkg_path=gpkg_p, route_csv_path=rotacsv_p)
+        if loaded:
+            import datetime as _dt
+            try:
+                mtime = _dt.datetime.fromtimestamp(os.path.getmtime(gpkg_p))
+                mt_str = mtime.strftime("%Y-%m-%d %H:%M")
+            except Exception:
+                mt_str = "?"
+            QTimer.singleShot(100, lambda:
+                self.sys_log.log(
+                    f"Harita: {len(self.map_view._points)} nokta  |  "
+                    f"{gpkg_p}  |  son guncelleme: {mt_str}", T.PURPLE))
+        else:
+            tried = "\n  ".join(_candidates)
+            QTimer.singleShot(100, lambda:
+                self.sys_log.log(
+                    f"konum.gpkg bulunamadi. Aranan klasorler:\n  {tried}", T.AMBER))
+        # Tıklayınca toast göster
+        self.map_view.coord_copied.connect(self._on_map_copied)
+        M.addWidget(self.map_view, 1)
 
         # ══ SAĞ SÜTUN — Grafikler + IMU + ZED ══
         root.addWidget(vdiv())
@@ -1408,12 +1836,6 @@ class App(QWidget):
         self._zed_t.log.connect(self.sys_log.log)
         self._zed_t.start()
 
-        # Lidar thread — uygulama açılışında otomatik başlar
-        self._lidar_t = LidarThread()
-        self._lidar_t.points.connect(self.lidar_view.update_points)
-        self._lidar_t.log.connect(self.sys_log.log)
-        self._lidar_t.start()
-
         # engel.py UDP stream listener
         self._udp_cam_t = UdpThread(12346)
         self._udp_cam_t.frame.connect(self._on_zed_engel)
@@ -1423,8 +1845,23 @@ class App(QWidget):
         self._udp_dist_t.frame.connect(self._on_zed_dist)
         self._udp_dist_t.start()
 
+        # bev.py UDP stream listener (sol+sağ ZED panorama)
+        self._udp_bev_img_t = UdpThread(12348)
+        self._udp_bev_img_t.frame.connect(self._on_bev_frame)
+        self._udp_bev_img_t.start()
+
+        self._udp_bev_dist_t = UdpThread(12349)
+        self._udp_bev_dist_t.frame.connect(self._on_bev_dist)
+        self._udp_bev_dist_t.start()
+
         # engel.py — uygulama açılışında otomatik olarak ayrı pencerede başlar
         QTimer.singleShot(1500, self._engel_auto_start)
+
+        # bev.py (sol+sağ webcam) — engel.py'den 1sn sonra başlat
+        QTimer.singleShot(2500, self._bev_auto_start)
+
+        # Toast (harita kopyalama bildirimi vb.)
+        self._toast = Toast(self)
 
         # AI arka plan dataset üreteci — her 15sn'de otomatik örnek toplar
         if GACA_AI_OK:
@@ -1524,6 +1961,15 @@ class App(QWidget):
         self.c_lat.set(f"{d['lat']:.7f}"); self.c_lon.set(f"{d['lon']:.7f}")
         self.c_alt.set(f"{d['alt']:.2f}"); self.c_spd.set(f"{d['spd']:.2f}")
         self.c_sats.set(str(sats))
+
+        # Harita üzerinde araç anlık konumu (kırmızı nokta)
+        if hasattr(self, 'map_view'):
+            try:
+                self.map_view.update_vehicle(
+                    float(d['lat']), float(d['lon']),
+                    float(d.get('hdg', 0.0)))
+            except Exception:
+                pass
         hdop=d.get("hdop",0)
         self.c_hdop.set(f"{hdop:.2f}", T.GREEN if hdop<1.5 else T.AMBER if hdop<3 else T.RED)
         self.c_fix.set(fix_lbl, fix_col)
@@ -1674,15 +2120,6 @@ class App(QWidget):
         QTimer.singleShot(5000, lambda: self.save_lbl.setText(""))
 
     # ── UDP kareler ───────────────────────────────────
-    def _on_lidar_obstacle(self, detected: bool):
-        if detected:
-            self.lidar_status.setText(f"⚠ ENGEL TESPİT EDİLDİ — {LidarView.ENGEL_MESAFE}m içinde!")
-            self.lidar_status.setStyleSheet(f"color:{T.RED}; font-size:10px; font-weight:bold;")
-            self.sys_log.log(f"[LİDAR] ENGEL! {LidarView.ENGEL_MESAFE}m yakınında nesne var.", T.RED)
-        else:
-            self.lidar_status.setText("● Yol açık")
-            self.lidar_status.setStyleSheet(f"color:{T.GREEN}; font-size:10px;")
-
     def _engel_auto_start(self):
         """Uygulama açıldıktan 1.5sn sonra engel.py'yi otomatik başlatır."""
         # ZedThread kamerayı bırakmazsa engel.py bağlanamaz — önce durdur
@@ -1692,6 +2129,37 @@ class App(QWidget):
             self._zed_t.wait(3000)
             self._zed_t = None
         self._do_start_engel()
+
+    def _bev_auto_start(self):
+        """Uygulama açılırken bev.py'yi (sol+sağ webcam panorama) başlatır."""
+        if self._bev_proc and self._bev_proc.poll() is None:
+            return  # zaten çalışıyor
+        bev_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bev.py")
+        if not os.path.exists(bev_path):
+            self.sys_log.log("bev.py bulunamadı — BEV devre dışı.", T.AMBER)
+            return
+        try:
+            self._bev_proc = subprocess.Popen(
+                [sys.executable, bev_path],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            self.sys_log.log(
+                "bev.py başlatıldı — sol /dev/video0 + sağ /dev/video6 (webcam)",
+                T.PURPLE)
+        except Exception as ex:
+            self.sys_log.log(f"bev.py başlatılamadı: {ex}", T.RED)
+
+    def _stop_bev_proc(self):
+        """Çalışan bev.py sürecini sonlandırır."""
+        if self._bev_proc and self._bev_proc.poll() is None:
+            self._bev_proc.terminate()
+            try:
+                self._bev_proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self._bev_proc.kill()
+            self._bev_proc = None
+        # Arka planda takılı kalmış olabilir — temizle
+        os.system("pkill -9 -f bev.py")
 
     def _start_engel_proc(self):
         """Butondan tetiklenir: ZedThread'i kapat, 800ms bekle, engel.py başlat."""
@@ -1748,9 +2216,6 @@ class App(QWidget):
         self.engel_btn.setChecked(False)
         self.sys_log.log("engel.py durduruldu.", T.AMBER)
         
-        # Engel analizi durduğunda, ekranda kalan son ZED engelini temizle
-        self.lidar_view.update_zed_obstacle(999.0)
-        
         # Donanımsal olarak ZED kamerasının boşa çıkması için 1 saniye bekle ve başlat
         self.sys_log.log("Kamera donanımının serbest kalması bekleniyor...", T.DIM)
         QTimer.singleShot(1000, self._restart_zed)
@@ -1772,7 +2237,8 @@ class App(QWidget):
             self._stop_engel_proc()
 
     def _on_engel_mesafe_changed(self, val):
-        """Mesafe spinbox değişince sadece çalışan prosesi yeniden başlat."""
+        """Mesafe spinbox değişince çalışan engel.py prosesi yeniden başlatılır.
+        BEV (webcam) görsel modda, eşikten etkilenmez."""
         if self._engel_proc and self._engel_proc.poll() is None:
             self._engel_proc.terminate()
             self._engel_proc = None
@@ -1787,11 +2253,26 @@ class App(QWidget):
         self._render_zed(data)
 
     def _on_zed_dist(self, data):
+        pass
+
+    def _on_bev_frame(self, data):
+        """bev.py'den gelen panorama JPEG'i."""
+        self.bev_view.update_frame(data)
+
+    def _on_bev_dist(self, data):
+        """bev.py'den gelen 'sol_dist,sag_dist' mesafeleri (placeholder veya gerçek)."""
         try:
-            dist = float(data.decode('utf-8'))
-            self.lidar_view.update_zed_obstacle(dist)
-        except:
+            sol_str, sag_str = data.decode('utf-8').split(',')
+            sol = float(sol_str); sag = float(sag_str)
+            self.bev_view.update_distances(sol, sag)
+        except Exception:
             pass
+
+    def _on_map_copied(self, msg):
+        """MapView tıklayınca koordinat panoya kopyalandı — toast göster."""
+        if hasattr(self, '_toast'):
+            self._toast.show_msg(msg, 1800)
+        self.sys_log.log(msg, T.GREEN)
 
     def _render_zed(self, data):
         px = QPixmap()
@@ -1860,15 +2341,20 @@ class App(QWidget):
         self._stop()
         if self._tcp_t:    self._tcp_t.stop()
         if self._mav_t:    self._mav_t.stop()
-        if self._lidar_t:  self._lidar_t.stop()
         if self._zed_t:    self._zed_t.stop()
         if hasattr(self, '_udp_cam_t') and self._udp_cam_t: self._udp_cam_t.stop()
         if hasattr(self, '_udp_dist_t') and self._udp_dist_t: self._udp_dist_t.stop()
+        if hasattr(self, '_udp_bev_img_t') and self._udp_bev_img_t: self._udp_bev_img_t.stop()
+        if hasattr(self, '_udp_bev_dist_t') and self._udp_bev_dist_t: self._udp_bev_dist_t.stop()
         if self._ai_bg:    self._ai_bg.stop(); self._ai_bg.wait(2000)
         if self._ai_thread and self._ai_thread.isRunning():
             self._ai_thread.wait(2000)
         if self._engel_proc and self._engel_proc.poll() is None:
             self._engel_proc.terminate()
+        if self._bev_proc and self._bev_proc.poll() is None:
+            self._bev_proc.terminate()
+        # Arka planda kalmış olabilecek bev.py süreçlerini de temizle
+        os.system("pkill -9 -f bev.py")
         e.accept()
 
 
