@@ -691,39 +691,53 @@ class Toast(QLabel):
 # ══════════════════════════════════════════════════════
 class MapView(QWidget):
     """
-    konum.gpkg → mor/krem noktalar.
-    Görsel rotasyon (varsayılan 130°) uygulanır — koordinat değerleri değişmez,
-    sadece çizim açısı döner. Tıklama da ters rotasyon ile doğru lat/lon verir.
+    konum.gpkg → krem noktalar (sabit harita).
 
-    Üzerinde:
-      • Krem/bej noktalar : harita verisi
-      • Kırmızı nokta + heading oku : araç anlık konumu (GPS)
-      • Hover'da fare imlecinin lat/lon'u sağ alt
-      • Tıklayınca lat/lon panoya kopyalanır + toast
+    Etkileşim yok — harita donuk. Görünümü değiştiren tek yol:
+      • Üst sağda 'Araca Kilitlen' butonu  → araç merkezde, yakın zoom
+      • Tekrar basılırsa                    → eski (varsayılan) görünüm
+
+    Çizilenler:
+      • Krem/bej noktalar             : konum.gpkg'deki harita verisi
+      • Kırmızı nokta + heading oku   : araç anlık GPS konumu
+      • Kırmızı 5m çizgi + X          : engel işaretleri
     """
-    coord_copied = pyqtSignal(str)   # toast için
+    coord_copied = pyqtSignal(str)   # (kullanılmıyor — kalıyor uyumluluk için)
 
-    # Görsel rotasyon (derece). Kuzey'den saat yönüne pozitif.
-    ROTATION_DEG = 0.0
+    # SABİT görünüm parametreleri — kullanıcı dokunamaz.
+    DEFAULT_ROTATION_DEG = 130.0
+    DEFAULT_ZOOM         = 1.64
 
     def __init__(self):
         super().__init__()
         self._points = []        # [(lat, lon), ...]
         self._lat_min = self._lat_max = None
         self._lon_min = self._lon_max = None
-        self._cx = 0.0           # ll-merkezi (rotasyon ekseni)
-        self._cy = 0.0
-        self._scale = 1.0
         self._car_lat = None
         self._car_lon = None
         self._car_heading = 0.0
-        self._mouse_x = -1
-        self._mouse_y = -1
-        self._hover_lat = None
-        self._hover_lon = None
 
-        self.setMouseTracking(True)
-        self.setCursor(Qt.CrossCursor)
+        # Görsel dönüştürme state'i — SABİT (kullanıcı dokunamaz)
+        # Sadece "Araca Kilitlen" butonu zoom_locked'i değiştirir.
+        self.rotation_deg = self.DEFAULT_ROTATION_DEG
+        self._zoom        = self.DEFAULT_ZOOM
+        self._pan_x       = 0.0
+        self._pan_y       = 0.0
+
+        # Araca kilitleme modu — True ise araç haritanın merkezinde durur,
+        # zoom yakınlaştırılır. False ise normal sabit görünüm.
+        self.locked_to_vehicle = False
+        self.LOCK_ZOOM = 4.0   # kilitliyken yakınlaştırma katsayısı (DEFAULT_ZOOM × ?)
+
+        # Engel işaretleri — her biri:
+        #   {"lat": ..., "lon": ..., "hdg": ..., "dist": ...,
+        #    "ts": "2026-04-27 17:30:42"}
+        # paintEvent her engelin GPS noktasından heading yönünde 5m kırmızı
+        # çizgi (şerit-kapatma efekti) çizer.
+        self._obstacles = []
+        self.OBSTACLE_LINE_M = 5.0   # haritada gösterilen kırmızı çizgi uzunluğu
+
+        # Etkileşim KAPALI — harita sabit, donuk
         self.setStyleSheet(
             f"background:{T.BG1}; border:1px solid {T.LINE}; border-radius:4px;")
         self.setMinimumHeight(220)
@@ -793,12 +807,59 @@ class MapView(QWidget):
         self._car_heading = heading
         self.update()
 
-    # ── Koordinat <-> piksel dönüşümü (rotasyonlu) ─────
+    # ── Engel işaretleri ───────────────────────────────
+    def add_obstacle(self, lat, lon, heading, dist_m, ts=None):
+        """Haritaya bir engel işareti ekle. heading = aracın o anki pusula yönü
+        (0=kuzey, saat yönü pozitif). paintEvent bu noktadan heading yönünde
+        OBSTACLE_LINE_M metrelik kırmızı çizgi çizer."""
+        try:
+            self._obstacles.append({
+                "lat": float(lat), "lon": float(lon),
+                "hdg": float(heading), "dist": float(dist_m),
+                "ts": ts or "",
+            })
+            self.update()
+        except (TypeError, ValueError):
+            pass
+
+    def clear_obstacles(self):
+        self._obstacles = []
+        self.update()
+
+    def load_obstacles_from_csv(self, path):
+        """CSV: tarih,saat,lat,lon,heading,mesafe — başlık varsa atlar."""
+        if not os.path.exists(path):
+            return 0
+        import csv as _csv
+        n = 0
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                rdr = _csv.reader(f)
+                for row in rdr:
+                    if not row or row[0].lower().startswith("tarih"):
+                        continue
+                    try:
+                        d, t, la, lo, hdg, dist = row[:6]
+                        self._obstacles.append({
+                            "lat": float(la), "lon": float(lo),
+                            "hdg": float(hdg), "dist": float(dist),
+                            "ts": f"{d} {t}",
+                        })
+                        n += 1
+                    except (ValueError, IndexError):
+                        continue
+        except Exception:
+            return 0
+        self.update()
+        return n
+
+    # ── Koordinat <-> piksel dönüşümü (rotasyon + zoom + pan) ─────
     def _compute_transform(self, w, h):
-        """Widget boyutuna göre uniform ölçek + rotasyon parametrelerini hesapla.
-        Döndürür: (cx_ll, cy_ll, scale, w, h)
-        cx_ll, cy_ll : harita merkezi (lon, lat)  (rotasyon ekseni)
-        scale        : 1° -> piksel ölçüsü (uniform — 130° döndürünce kayma olmasın)
+        """Widget boyutuna göre fit-scale + zoom + rotasyon + pan parametreleri.
+        Döndürür: (cx_ll, cy_ll, scale_eff, w, h)
+          cx_ll, cy_ll : harita lat/lon merkezi (rotasyon ekseni)
+          scale_eff    : piksel/derece (uniform, zoom çarpılmış)
+        Pan ve rotasyon ayrı state'lerden okunur.
         """
         if self._lat_min is None:
             return None
@@ -808,17 +869,16 @@ class MapView(QWidget):
             return None
         cx_ll = (self._lon_min + self._lon_max) / 2.0
         cy_ll = (self._lat_min + self._lat_max) / 2.0
-        # Rotasyon sırasında bbox'ın diagonal'i widget'a sığsın diye
-        # diagonal_factor uygulanır (1.0..√2 arası).
-        # Basit yaklaşım: rotasyona dahil olabilecek max-extent kullan
-        rad = math.radians(self.ROTATION_DEG)
-        # Döndürülmüş bbox'ın kapsayan dikdörtgeninin yarı genişlikleri
+
+        # Rotasyon sırasında bbox'ın döndürülmüş kapsayan dikdörtgeni widget'a
+        # sığsın diye fit-scale'i ona göre hesaplıyoruz (1.0..√2 arası padding).
+        rad = math.radians(self.rotation_deg)
         hw = (dlon / 2.0) * abs(math.cos(rad)) + (dlat / 2.0) * abs(math.sin(rad))
         hh = (dlon / 2.0) * abs(math.sin(rad)) + (dlat / 2.0) * abs(math.cos(rad))
-        # Widget'a sığacak ölçek (px / derece) — uniform
-        margin = 0.96  # Daha yakından çizilmesi için %96
-        scale = min(w / (2 * hw), h / (2 * hh)) * margin
-        return cx_ll, cy_ll, scale, w, h
+        # Fit ölçek (px/derece), %96 marj ile
+        fit_scale = min(w / (2 * hw), h / (2 * hh)) * 0.96
+        scale_eff = fit_scale * self._zoom
+        return cx_ll, cy_ll, scale_eff, w, h
 
     def _ll_to_xy(self, lat, lon, w, h, tr=None):
         if tr is None:
@@ -830,13 +890,13 @@ class MapView(QWidget):
         ox = (lon - cx_ll)
         oy = (cy_ll - lat)   # ekran y aşağı pozitif
         # Rotasyon (saat yönü pozitif)
-        rad = math.radians(self.ROTATION_DEG)
+        rad = math.radians(self.rotation_deg)
         cos_r, sin_r = math.cos(rad), math.sin(rad)
         rx = ox * cos_r - oy * sin_r
         ry = ox * sin_r + oy * cos_r
-        # Pikselle ölçekle ve widget merkezine ofsetle
-        px = w / 2.0 + rx * scale
-        py = h / 2.0 + ry * scale
+        # Pikselle ölçekle, pan ekle, widget merkezine ofsetle
+        px = w / 2.0 + rx * scale + self._pan_x
+        py = h / 2.0 + ry * scale + self._pan_y
         return int(px), int(py)
 
     def _xy_to_ll(self, x, y, w, h):
@@ -844,11 +904,11 @@ class MapView(QWidget):
         if tr is None:
             return None, None
         cx_ll, cy_ll, scale, _, _ = tr
-        # Widget merkezinden pikselce uzaklık
-        dx = (x - w / 2.0) / scale
-        dy = (y - h / 2.0) / scale
+        # Widget merkezinden pan-düzeltilmiş pikselce uzaklık
+        dx = (x - w / 2.0 - self._pan_x) / scale
+        dy = (y - h / 2.0 - self._pan_y) / scale
         # Ters rotasyon
-        rad = math.radians(-self.ROTATION_DEG)
+        rad = math.radians(-self.rotation_deg)
         cos_r, sin_r = math.cos(rad), math.sin(rad)
         ox = dx * cos_r - dy * sin_r
         oy = dx * sin_r + dy * cos_r
@@ -856,28 +916,31 @@ class MapView(QWidget):
         lat = cy_ll - oy
         return lat, lon
 
-    # ── Fare ───────────────────────────────────────────
-    def mouseMoveEvent(self, e):
-        self._mouse_x = e.x(); self._mouse_y = e.y()
-        lat, lon = self._xy_to_ll(e.x(), e.y(), self.width(), self.height())
-        self._hover_lat, self._hover_lon = lat, lon
+    # ── Araca Kilitlenme ───────────────────────────────
+    def set_locked(self, locked: bool):
+        """Araca kilitlenme modunu aç/kapat.
+        - Açılınca  : zoom yakınlaşır, araç haritanın merkezinde tutulur
+                      (paintEvent her karede pan'i araca göre günceller)
+        - Kapanınca : zoom ve pan varsayılana döner, harita tekrar
+                      sabit/merkezli görünür (130°, 1.64x)
+        """
+        self.locked_to_vehicle = bool(locked)
+        if not self.locked_to_vehicle:
+            # Eski varsayılan görünüme dön
+            self.rotation_deg = self.DEFAULT_ROTATION_DEG
+            self._zoom        = self.DEFAULT_ZOOM
+            self._pan_x       = 0.0
+            self._pan_y       = 0.0
+        else:
+            # Yakınlaştır — pan paintEvent'te araç pozisyonuna göre hesaplanır
+            self._zoom = self.DEFAULT_ZOOM * self.LOCK_ZOOM
         self.update()
 
-    def leaveEvent(self, _):
-        self._mouse_x = -1; self._mouse_y = -1
-        self._hover_lat = self._hover_lon = None
-        self.update()
+    def toggle_lock(self):
+        """Kilitleme modunu tersine çevir. Buton click handler'ı çağırır."""
+        self.set_locked(not self.locked_to_vehicle)
+        return self.locked_to_vehicle
 
-    def mousePressEvent(self, e):
-        if e.button() != Qt.LeftButton: return
-        lat, lon = self._xy_to_ll(e.x(), e.y(), self.width(), self.height())
-        if lat is None: return
-        txt = f"{lat:.7f}, {lon:.7f}"
-        try:
-            QApplication.clipboard().setText(txt)
-            self.coord_copied.emit(f"📋 Kopyalandı: {txt}")
-        except Exception:
-            self.coord_copied.emit("Kopyalama başarısız")
 
     # ── Çizim ──────────────────────────────────────────
     def paintEvent(self, _):
@@ -893,6 +956,22 @@ class MapView(QWidget):
                        "Harita yüklenmedi.\n(konum.gpkg bulunamadı)")
             return
 
+        # Kilitli moddayken: pan'ı her karede araç widget merkezine gelecek
+        # şekilde güncelle (araç GPS'i değişince harita da hareket eder).
+        if self.locked_to_vehicle and self._car_lat is not None:
+            # Önce pan=0 ile araç piksel pozisyonunu hesapla, sonra widget
+            # merkezine gelecek kadar pan ekle.
+            old_pan_x, old_pan_y = self._pan_x, self._pan_y
+            self._pan_x = 0.0
+            self._pan_y = 0.0
+            cx_temp, cy_temp = self._ll_to_xy(self._car_lat, self._car_lon, W, H)
+            if cx_temp is not None:
+                self._pan_x = (W / 2.0) - cx_temp
+                self._pan_y = (H / 2.0) - cy_temp
+            else:
+                # Araç çizilebilir değilse eski pan'ı geri yükle
+                self._pan_x, self._pan_y = old_pan_x, old_pan_y
+
         # Transform'u bir kez hesapla (her nokta için tekrar hesaplama)
         tr = self._compute_transform(W, H)
 
@@ -906,45 +985,99 @@ class MapView(QWidget):
             if x is not None:
                 p.drawEllipse(x - r, y - r, r * 2, r * 2)
 
-        # Araç (kırmızı nokta + yön oku)
-        if self._car_lat is not None:
+        # Engel işaretleri — kırmızı şerit-kapatma çizgileri
+        # Her engel: araç o noktadan heading yönünde 5m ileri için kırmızı çizgi.
+        # Heading'i lat/lon offsete çevirmek için: 1° lat ≈ 111000m,
+        #                                          1° lon ≈ 111000m * cos(lat)
+        if self._obstacles:
+            for ob in self._obstacles:
+                la0, lo0 = ob["lat"], ob["lon"]
+                hdg = ob["hdg"]
+                # heading: 0=kuzey, saat yönü +. Kuzey=+lat yönü, Doğu=+lon yönü.
+                hdg_rad = math.radians(hdg)
+                meters = self.OBSTACLE_LINE_M
+                dlat = (meters * math.cos(hdg_rad)) / 111000.0
+                dlon = (meters * math.sin(hdg_rad)) / (111000.0 * max(0.01, math.cos(math.radians(la0))))
+                la1 = la0 + dlat
+                lo1 = lo0 + dlon
+                x0, y0 = self._ll_to_xy(la0, lo0, W, H, tr)
+                x1, y1 = self._ll_to_xy(la1, lo1, W, H, tr)
+                if x0 is None or x1 is None:
+                    continue
+                # Kalın yarı saydam dış çizgi (ışıma) + iç kalın kırmızı
+                p.setPen(QPen(QColor(255, 30, 30, 90), 9, Qt.SolidLine, Qt.RoundCap))
+                p.drawLine(x0, y0, x1, y1)
+                p.setPen(QPen(QColor(255, 50, 50), 4, Qt.SolidLine, Qt.RoundCap))
+                p.drawLine(x0, y0, x1, y1)
+                # Başlangıç noktasında küçük X işareti (engel kaynağı)
+                p.setPen(QPen(QColor(255, 255, 255), 2))
+                p.drawLine(x0 - 4, y0 - 4, x0 + 4, y0 + 4)
+                p.drawLine(x0 - 4, y0 + 4, x0 + 4, y0 - 4)
+
+        # Araç (kırmızı nokta + yön oku) — anlık GPS konumu
+        car_state = "yok"   # "yok" | "icerde" | "disarda"
+        if self._car_lat is not None and self._car_lon is not None:
             cx, cy = self._ll_to_xy(self._car_lat, self._car_lon, W, H, tr)
             if cx is not None:
-                # Yön oku — heading kuzey=0, saat yönü pozitif. Görsel
-                # rotasyona uyum için ROTATION_DEG'i de ekle.
-                rad = math.radians(self._car_heading + self.ROTATION_DEG)
-                ax = int(cx + 16 * math.sin(rad))
-                ay = int(cy - 16 * math.cos(rad))
-                p.setPen(QPen(QColor(255, 80, 80), 2))
-                p.drawLine(cx, cy, ax, ay)
-                p.setPen(QPen(QColor(255, 255, 255), 1.5))
-                p.setBrush(QColor(255, 50, 50))
-                p.drawEllipse(cx - 6, cy - 6, 12, 12)
+                # Bbox dışında mı? (widget kenarına clamp edip turuncu çiziyoruz)
+                margin_px = 12
+                outside = (cx < margin_px or cx > W - margin_px or
+                           cy < margin_px or cy > H - margin_px)
+                if outside:
+                    car_state = "disarda"
+                    cx = max(margin_px, min(W - margin_px, cx))
+                    cy = max(margin_px, min(H - margin_px, cy))
+                    fill_col = QColor(255, 140, 0)   # turuncu — harita dışı
+                    glow_col = QColor(255, 140, 0, 80)
+                else:
+                    car_state = "icerde"
+                    fill_col = QColor(255, 40, 40)   # parlak kırmızı
+                    glow_col = QColor(255, 40, 40, 70)
 
-        # Üst sol başlık
-        p.setPen(QColor(180, 180, 180))
+                # 1) Yumuşak dış parıltı (görünürlüğü artırır)
+                p.setPen(Qt.NoPen)
+                p.setBrush(glow_col)
+                p.drawEllipse(cx - 18, cy - 18, 36, 36)
+
+                # 2) Yön oku — heading: kuzey=0, saat yönü pozitif.
+                #    Haritayı 130° döndürdüğümüz için aynı dönüşü oka da uyguluyoruz
+                #    ki gerçek pusula yönünü göstersin.
+                rad = math.radians(self._car_heading + self.rotation_deg)
+                ax_ = int(cx + 22 * math.sin(rad))
+                ay_ = int(cy - 22 * math.cos(rad))
+                p.setPen(QPen(QColor(255, 255, 255), 3))
+                p.drawLine(cx, cy, ax_, ay_)
+                p.setPen(QPen(fill_col, 2))
+                p.drawLine(cx, cy, ax_, ay_)
+
+                # 3) Beyaz dış halka + içte kırmızı dolgu (kalın çizgi, kontrast yüksek)
+                p.setPen(QPen(QColor(255, 255, 255), 2.5))
+                p.setBrush(fill_col)
+                p.drawEllipse(cx - 8, cy - 8, 16, 16)
+                # 4) İç beyaz nokta — odak verir
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(255, 255, 255))
+                p.drawEllipse(cx - 2, cy - 2, 4, 4)
+
+        # Üst sol başlık — sade, sabit harita için
         p.setFont(QFont("Courier New", 8))
-        info = f"{len(self._points)} pt  •  rot {self.ROTATION_DEG:.0f}°"
-        if self._car_lat is not None: info += "  •  ARAÇ: aktif"
+        info = f"{len(self._points)} pt"
+        if self.locked_to_vehicle:
+            info += "  •  🔒 ARACA KİLİTLİ"
+        if self._obstacles:
+            info += f"  •  ENGEL: {len(self._obstacles)}"
+        if car_state == "icerde":
+            info += f"  •  ARAÇ: {self._car_lat:.6f}, {self._car_lon:.6f}  hdg {self._car_heading:.0f}°"
+            p.setPen(QColor(120, 230, 120))
+        elif car_state == "disarda":
+            info += "  •  ARAÇ: HARİTA DIŞINDA"
+            p.setPen(QColor(255, 165, 0))
+        else:
+            info += "  •  ARAÇ: GPS bekleniyor"
+            p.setPen(QColor(180, 180, 180))
         p.drawText(8, 14, info)
 
-        # Hover bilgisi (sağ alt) + crosshair
-        if self._hover_lat is not None:
-            txt = f"{self._hover_lat:.6f}, {self._hover_lon:.6f}"
-            p.setFont(QFont("Courier New", 9, QFont.Bold))
-            fm = p.fontMetrics()
-            tw = fm.horizontalAdvance(txt)
-            p.fillRect(W - tw - 14, H - 22, tw + 10, 16, QColor(0, 0, 0, 180))
-            p.setPen(QColor(255, 255, 255))
-            p.drawText(W - tw - 9, H - 10, txt)
-            p.setPen(QPen(QColor(255, 255, 255, 90), 1, Qt.DashLine))
-            p.drawLine(0, self._mouse_y, W, self._mouse_y)
-            p.drawLine(self._mouse_x, 0, self._mouse_x, H)
 
-        # "Tıkla=kopyala" ipucu (sol alt)
-        p.setPen(QColor(120, 120, 120))
-        p.setFont(QFont(T.SANS, 8))
-        p.drawText(8, H - 8, "tıkla → panoya kopyala")
 
 
 # ══════════════════════════════════════════════════════
@@ -1489,6 +1622,17 @@ class App(QWidget):
         self._ai_thread = None           # tek seferlik AI soru thread'i
         self._ai_bg = None               # arka plan dataset thread'i
 
+        # Engel kayıt durumu
+        # _engel_son_lat/lon : aynı engelin spam'ini önlemek için son işaretlenen GPS
+        # _engel_son_ts      : son işaret zamanı (saniye)
+        # ENGEL_DEBOUNCE_M   : bu kadar metre uzaklaşılmadan / saniye geçmeden yeni engel sayılmaz
+        self._engel_son_lat = None
+        self._engel_son_lon = None
+        self._engel_son_ts  = 0.0
+        self.ENGEL_DEBOUNCE_M  = 2.0    # metre
+        self.ENGEL_DEBOUNCE_S  = 5.0    # saniye
+        self._engel_log_path   = None   # ilk engel anında oluşturulur
+
         self.setWindowTitle("Araç Kontrol Paneli")
         self.setMinimumSize(1280, 780)
         self.setStyleSheet(f"""
@@ -1708,11 +1852,30 @@ class App(QWidget):
         # ══ HARİTA — ZED ve engel kontrolü altındaki boş alana yerleşir ══
         M.addWidget(hdiv())
         map_hdr = QHBoxLayout()
-        map_hdr.addWidget(sec_label("HARİTA  (konum.gpkg + rota.csv)"))
+        map_hdr.addWidget(sec_label("HARİTA  (konum.gpkg)"))
         map_hdr.addStretch()
-        self.map_hint = QLabel("tıkla → kopyala")
-        self.map_hint.setStyleSheet(f"color:{T.MUTED}; font-size:9px;")
-        map_hdr.addWidget(self.map_hint)
+
+        # Araca kilitlenme butonu — basınca harita araç merkezli yakın görünüme,
+        # tekrar basınca eski sabit görünüme döner.
+        self.lock_btn = QPushButton("🔓 Araca Kilitlen")
+        self.lock_btn.setCheckable(True)
+        self.lock_btn.setFixedHeight(22)
+        self.lock_btn.setCursor(Qt.PointingHandCursor)
+        self.lock_btn.setStyleSheet(f"""
+            QPushButton {{
+                background:{T.BG2}; color:{T.TEXT};
+                border:1px solid {T.LINE}; border-radius:3px;
+                padding:0 10px; font-size:10px;
+            }}
+            QPushButton:hover  {{ background:{T.BG3}; }}
+            QPushButton:checked {{
+                background:#1a3a1a; color:{T.GREEN};
+                border:1px solid {T.GREEN};
+            }}
+        """)
+        self.lock_btn.clicked.connect(self._toggle_map_lock)
+        map_hdr.addWidget(self.lock_btn)
+
         M.addLayout(map_hdr)
 
         self.map_view = MapView()
@@ -1758,6 +1921,18 @@ class App(QWidget):
         # Tıklayınca toast göster
         self.map_view.coord_copied.connect(self._on_map_copied)
         M.addWidget(self.map_view, 1)
+
+        # Geçmiş engel kayıtları (engel_log.csv) varsa yükle ve haritada göster
+        try:
+            engel_csv = os.path.join(_BASE, "Kayitli-Veri", "engel_log.csv")
+            if os.path.exists(engel_csv):
+                n = self.map_view.load_obstacles_from_csv(engel_csv)
+                if n > 0:
+                    QTimer.singleShot(150, lambda: self.sys_log.log(
+                        f"Geçmiş engel kayıtları: {n} işaret yüklendi (engel_log.csv)",
+                        T.AMBER))
+        except Exception:
+            pass
 
         # ══ SAĞ SÜTUN — Grafikler + IMU + ZED ══
         root.addWidget(vdiv())
@@ -2253,7 +2428,73 @@ class App(QWidget):
         self._render_zed(data)
 
     def _on_zed_dist(self, data):
-        pass
+        """engel.py UDP 12347 → 'min_dist' (metre, string).
+        Eşik altıysa ve son engelden yeterince uzaklaşıldıysa: haritaya
+        kırmızı şerit-kapatma çizgisi ekle ve engel_log.csv'ye kaydet."""
+        # 1) Veriyi parse et
+        try:
+            min_dist = float(data.decode('utf-8').strip())
+        except (ValueError, AttributeError, UnicodeDecodeError):
+            return
+
+        # 2) Eşik kontrolü — kullanıcı spinbox'ından oku
+        try:
+            esik = float(self.engel_spin.value())
+        except Exception:
+            esik = 4.0
+        if min_dist >= esik or min_dist <= 0:
+            return
+
+        # 3) Son GPS yoksa engel haritada işlemlenemez (konum bilinmiyor)
+        d = getattr(self, "_last_gps", None)
+        if not d or d.get('lat', 0) == 0 or d.get('lon', 0) == 0:
+            return
+        lat = float(d['lat']); lon = float(d['lon']); hdg = float(d.get('hdg', 0.0))
+
+        # 4) Debounce — aynı engeli üst üste işaretleme
+        import time as _t
+        now = _t.time()
+        if self._engel_son_lat is not None:
+            # Yaklaşık metre cinsinden mesafe (parkur 100m ölçeğinde haversine
+            # gerek yok — düz Öklid yeterli)
+            dlat_m = (lat - self._engel_son_lat) * 111000.0
+            dlon_m = (lon - self._engel_son_lon) * 111000.0 * math.cos(math.radians(lat))
+            mesafe = math.sqrt(dlat_m * dlat_m + dlon_m * dlon_m)
+            yeterince_uzakta = mesafe >= self.ENGEL_DEBOUNCE_M
+            yeterince_eskidi  = (now - self._engel_son_ts) >= self.ENGEL_DEBOUNCE_S
+            if not (yeterince_uzakta or yeterince_eskidi):
+                return  # spam — yeni engel sayılmaz
+
+        self._engel_son_lat = lat
+        self._engel_son_lon = lon
+        self._engel_son_ts  = now
+
+        # 5) Haritaya işle
+        import datetime as _dt
+        ts_str = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if hasattr(self, 'map_view'):
+            self.map_view.add_obstacle(lat, lon, hdg, min_dist, ts=ts_str)
+
+        # 6) CSV'ye kaydet — Kayitli-Veri/engel_log.csv (append, başlık yoksa yaz)
+        try:
+            base = os.path.dirname(os.path.abspath(__file__))
+            kayit_dir = os.path.join(base, "Kayitli-Veri")
+            os.makedirs(kayit_dir, exist_ok=True)
+            self._engel_log_path = os.path.join(kayit_dir, "engel_log.csv")
+            yeni_dosya = not os.path.exists(self._engel_log_path)
+            with open(self._engel_log_path, "a", encoding="utf-8") as f:
+                if yeni_dosya:
+                    f.write("tarih,saat,lat,lon,heading,mesafe\n")
+                d_str, t_str = ts_str.split(" ")
+                f.write(f"{d_str},{t_str},{lat:.7f},{lon:.7f},{hdg:.1f},{min_dist:.2f}\n")
+        except Exception as ex:
+            self.sys_log.log(f"engel_log.csv yazılamadı: {ex}", T.RED)
+
+        # 7) Sistem log'una ve toast'a bildir
+        msg = f"⚠ Engel: {min_dist:.2f}m @ {lat:.6f},{lon:.6f}"
+        self.sys_log.log(msg, T.RED)
+        if hasattr(self, '_toast'):
+            self._toast.show_msg(msg, 1500)
 
     def _on_bev_frame(self, data):
         """bev.py'den gelen panorama JPEG'i."""
@@ -2273,6 +2514,21 @@ class App(QWidget):
         if hasattr(self, '_toast'):
             self._toast.show_msg(msg, 1800)
         self.sys_log.log(msg, T.GREEN)
+
+    def _toggle_map_lock(self):
+        """'Araca Kilitlen' butonu basıldı — kilit modunu aç/kapat."""
+        if not hasattr(self, "map_view"):
+            return
+        kilitli = self.map_view.toggle_lock()
+        if kilitli:
+            self.lock_btn.setText("🔒 Kilit Aç")
+            self.sys_log.log("🔒 Harita araca kilitlendi.", T.GREEN)
+        else:
+            self.lock_btn.setText("🔓 Araca Kilitlen")
+            self.sys_log.log("🔓 Harita normal görünüme döndü.", T.MUTED)
+        # Buton checked durumu state ile senkron olsun (tıklama ile zaten oluyor
+        # ama setChecked ile güvene alalım — örn. dış kodla state değişirse)
+        self.lock_btn.setChecked(kilitli)
 
     def _render_zed(self, data):
         px = QPixmap()
