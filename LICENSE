@@ -1,0 +1,119 @@
+MUHAMMED OKBİ LİSANSI 1.0
+İsim Göster veya İzin Al
+
+Copyright (c) 2027 Muhammed Okbi (https://github.com/Muhammedokbi)
+İzin için iletişim / Contact for permission: https://muhammedokbi.github.io/profile/
+
+Yazılımı kullanan, kopyalayan, değiştiren veya paylaşan herkes bu şartları
+kabul etmiş olur. Burada açıkça verilmeyen bütün haklar saklıdır.
+
+1. TANIMLAR
+   "Yazılım", bu depodaki kod, tasarım, belge, görsel ve diğer dosyalardır;
+   8. maddedeki üçüncü taraf parçalar hariçtir.
+   "Hak sahibi", Muhammed Okbi'dir.
+   "Ticari kullanım", para veya başka bir ticari yarar sağlamaya yönelik her
+   kullanım ile bir şirketin içinde veya adına yapılan her kullanımdır.
+
+2. KİŞİSEL KULLANIM
+   Ticari olmayan kişisel kullanım, inceleme ve değiştirme serbesttir.
+
+3. OKUL, ARAŞTIRMA VE KURUM KULLANIMI
+   Okul, üniversite, araştırma kuruluşu, dernek, vakıf ve kamu kurumlarındaki
+   kullanım ile ödev, proje, tez, makale, yarışma ve sunumlardaki kullanım,
+   ticari olmamak şartıyla ve ancak şu ikisinden biri yapılırsa serbesttir:
+   a) Hak sahibinin adı 4. maddeye göre gösterilir; veya
+   b) Hak sahibinden önceden yazılı izin alınır.
+
+4. İSMİN GÖSTERİLMESİ
+   Aşağıdaki bilgi, kullanıldığı işin kolayca görülen bir yerine (README,
+   "hakkında" ekranı, rapor, sunum veya kaynakça gibi) yazılır:
+   Muhammed Okbi - https://github.com/Muhammedokbi
+   Bu, hak sahibinin o işi desteklediği izlenimini verecek biçimde yapılamaz.
+
+5. PAYLAŞMA
+   Yazılım, değiştirilmiş olsun olmasın, ticari olmayan amaçla paylaşılabilir.
+   Her kopyada bu lisans ve yukarıdaki telif satırı kalır, 4. maddedeki bilgi
+   gösterilir ve değişiklik yapıldıysa bu belirtilir.
+
+6. TİCARİ KULLANIM
+   Ticari kullanım için hak sahibinden önceden yazılı izin alınması şarttır.
+   Hak sahibi izni ücrete veya başka şartlara bağlayabilir ya da vermeyebilir.
+
+7. İHLAL
+   Bu şartlara uymayanın bu lisanstan doğan hakları kendiliğinden sona erer.
+   İlk ihlal, yazılı bildirimden sonraki 30 gün içinde tamamen giderilirse
+   haklar geri gelir. Hak sahibi yazılımın kaldırılmasını isteyebilir ve
+   kanundan doğan bütün haklarını kullanabilir.
+
+8. ÜÇÜNCÜ TARAF PARÇALAR
+   Başkalarına ait kütüphane, model, görsel ve yazı tipleri bu lisansa girmez, kendi lisanslarında kalır.
+   Başkasına ait olanlar: `rtk/venv`, `rtk/gaca_env` ve `rtk/gaca_yeniden` içindeki Python paketleri. Bu değişiklikten önce MIT ile alınmış kopyalar MIT lisansında kalır.
+
+9. DİĞER HAKLAR
+   Bu lisans, kanunun tanıdığı istisnaları, GitHub kullanım şartlarının GitHub
+   kullanıcılarına verdiği hakları ve daha önce başka bir lisansla alınmış
+   kopyalardaki hakları kaldırmaz.
+
+10. GARANTİ YOKTUR
+   Yazılım olduğu gibi, hiçbir garanti verilmeden sunulur. Kanunun izin verdiği
+   ölçüde hak sahibi, yazılımdan veya kullanımından doğan zararlardan sorumlu
+   değildir.
+
+11. DİL
+   Türkçe metin ile İngilizce metin arasında fark olursa Türkçe metin geçerlidir.
+
+----------------------------------------------------------------------
+
+MUHAMMED OKBI LICENSE 1.0
+Credit or Ask Permission (English translation)
+
+Copyright (c) 2027 Muhammed Okbi (https://github.com/Muhammedokbi)
+
+By using, copying, changing or sharing the software you accept these terms.
+All rights not expressly granted here are reserved.
+
+1. DEFINITIONS. "Software" means the code, designs, documents, images and other
+   files in this repository, except the third-party parts in section 8.
+   "Licensor" means Muhammed Okbi. "Commercial use" means any use aimed at
+   money or other commercial advantage, and any use within or on behalf of a
+   company.
+
+2. PERSONAL USE. Noncommercial personal use, study and modification are free.
+
+3. SCHOOL, RESEARCH AND INSTITUTIONAL USE. Use in schools, universities,
+   research organizations, associations, foundations and public institutions,
+   and use in homework, projects, theses, papers, competitions and
+   presentations, is allowed only if it is noncommercial and either
+   a) the licensor is credited as described in section 4; or
+   b) the licensor has given prior written permission.
+
+4. CREDIT. Put the following in an easily visible place in the work, such as a
+   README, "about" screen, report, presentation or bibliography:
+   Muhammed Okbi - https://github.com/Muhammedokbi
+   The credit must not suggest that the licensor endorses the work.
+
+5. SHARING. The software may be shared, changed or unchanged, for noncommercial
+   purposes. Every copy must keep this license and the copyright line above,
+   show the credit in section 4, and state any changes made.
+
+6. COMMERCIAL USE. Commercial use requires the licensor's prior written
+   permission. The licensor may charge a fee, set other conditions, or refuse.
+
+7. VIOLATIONS. Rights under this license end automatically for anyone who breaks
+   these terms. They return if a first violation is fully corrected within 30
+   days of written notice. The licensor may demand removal of the software and
+   use every right the law provides.
+
+8. THIRD-PARTY PARTS. Libraries, models, images and fonts that belong to others
+   are not covered by this license and keep their own licenses. See section 8 of
+   the Turkish text for any parts named for this repository.
+
+9. OTHER RIGHTS. This license does not limit exceptions provided by law, rights
+   that the GitHub Terms of Service give to GitHub users, or rights in copies
+   already received under another license.
+
+10. NO WARRANTY. The software is provided as is, without any warranty. As far as
+   the law allows, the licensor is not liable for any damage arising from the
+   software or its use.
+
+11. LANGUAGE. If the Turkish and English texts differ, the Turkish text governs.

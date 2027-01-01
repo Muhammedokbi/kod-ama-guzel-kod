@@ -5,7 +5,7 @@
   <version>0.0.0</version>
   <description>Lidar engel tespit sistemi</description>
   <maintainer email="okbi@todo.todo">okbi</maintainer>
-  <license>Apache License 2.0</license>
+  <license>Muhammed Okbi License 1.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>rclcpp</depend>

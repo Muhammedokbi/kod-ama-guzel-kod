@@ -912,7 +912,18 @@ Toplam                   : ~8-9 thread
 
 **Geliştirici:** GACA Ekibi  
 **Framework:** PyQt5 + MAVLink + ZED SDK + Ollama  
-**Lisans:** MIT (ticari kullanım serbest)
+
+Telif hakkı (c) 2027 Muhammed Okbi. Bu proje [Muhammed Okbi Lisansı 1.0](LICENSE) ile paylaşılır.
+
+- **Kişisel kullanım:** ticari olmayan, kendi başına kullanım serbesttir.
+- **Okul, üniversite, araştırma ve kurumlar:** ya Muhammed Okbi adı görünür biçimde yazılır ya da önceden yazılı izin alınır.
+- **Paylaşma:** değiştirilmiş olsa bile her kopyada lisans ve şu satır kalır:
+  `Copyright (c) 2027 Muhammed Okbi (https://github.com/Muhammedokbi)`
+- **Ticari kullanım:** para kazanmak için veya şirkette kullanmadan önce yazılı izin şarttır.
+- **İzin için iletişim:** [https://muhammedokbi.github.io/profile/](https://muhammedokbi.github.io/profile/)
+- Başkalarına ait kütüphane, model, görsel ve yazı tipleri bu lisansa girmez, kendi lisanslarında kalır. Başkasına ait olanlar: `rtk/venv`, `rtk/gaca_env` ve `rtk/gaca_yeniden` içindeki Python paketleri. Bu değişiklikten önce MIT ile alınmış kopyalar MIT lisansında kalır.
+
+**English:** Personal noncommercial use is free. Schools, universities, researchers and institutions must either visibly credit Muhammed Okbi or get prior written permission. Shared copies must keep the license and the copyright line above. Commercial use needs prior written permission: [contact](https://muhammedokbi.github.io/profile/). Third-party parts keep their own licenses.
 
 **Katkıda bulunmak için:**
 1. Fork yapın
